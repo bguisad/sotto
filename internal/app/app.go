@@ -287,10 +287,11 @@ func (a *application) startEntryWithSelection(action string, grab func(context.C
 	case "panel":
 		a.snip.Hide()
 		a.bubbles.HideTransient()
-		go a.bubbles.ShowTask(a.settings(), "input", "", nil, "", "", task.Valid, nil)
+		go a.bubbles.ShowTask(a.settings(), "input", "", nil, bubble.TaskStatus{}, task.Valid, nil)
 	case "selection":
 		if grab == nil {
-			grab = selection.Prepare(a.settings().Hotkeys.Selection)
+			cfg := a.settings()
+			grab = selection.Prepare(cfg.Hotkeys.Selection, cfg.ProtectClipboard)
 		}
 		a.snip.Hide()
 		a.bubbles.HideTransient()
@@ -334,59 +335,75 @@ func (a *application) grabSelection(task *entryTask, grab func(context.Context) 
 	} else {
 		log.Printf("selection: entry=%d via=%s elapsed=%s", task.ID(), sel.Via, elapsed)
 	}
-	message := selectionFeedback(err)
-	sel.Text = selectionText(sel.Text)
-	if sel.Text == "" && message == "" {
-		message = selectionFeedback(selection.ErrNoSelection)
-	}
-	if message == "" {
-		if err := translate.ValidateInput(sel.Text); err != nil {
-			sel.Text = ""
-			message = translate.UserMessage(err)
-		}
-	}
+	text, status := selectionContent(sel, err, task.minimal)
 	source := task.selectionSource(sel)
 	if task.minimal {
-		if message != "" {
-			a.showMinimalEntryError(task, source, message)
+		if text == "" {
+			a.showMinimalEntryError(task, source, status.Message)
 		} else {
 			mygo.RunOnMain(func() {
 				a.startMinimalJob(task, source, func(ctx context.Context, progress func(string)) translate.Result {
-					return a.minimalTranslation(ctx, sel.Text, progress)
+					return a.minimalTranslation(ctx, text, progress)
 				})
 			})
 		}
 		return
 	}
-	phase := ""
-	if message != "" {
-		phase = "error"
-	}
 	anchor := &bubble.Anchor{X: source.X + source.Width, Y: source.Y + source.Height}
-	shown := a.bubbles.ShowTask(a.settings(), "selection", sel.Text, anchor, phase, message, task.Valid, nil)
-	if shown.Win != nil && message == "" && task.Valid() {
-		a.runTranslation(shown.Win, bubble.RunReq{ReqID: shown.ReqID, SessionID: shown.ReqID, Revision: 0, Source: "selection", Text: sel.Text})
+	shown := a.bubbles.ShowTask(a.settings(), "selection", text, anchor, status, task.Valid, nil)
+	if shown.Win != nil && text != "" && task.Valid() {
+		a.runTranslation(shown.Win, bubble.RunReq{ReqID: shown.ReqID, SessionID: shown.ReqID, Revision: 0, Source: "selection", Text: text})
 	}
 }
 
-func selectionFeedback(err error) string {
-	if err == nil {
-		return ""
+// A restore warning can accompany usable text in the full bubble.
+func selectionContent(sel selection.Selection, err error, minimal bool) (text string, status bubble.TaskStatus) {
+	text = selectionText(sel.Text)
+	if err == nil && text == "" {
+		err = selection.ErrNoSelection
 	}
-	if message := platform.SelectionPermissionMessage(err); message != "" {
-		return message
+	if err != nil {
+		status = selectionFeedback(err, minimal)
+	} else if err := translate.ValidateInput(text); err != nil {
+		status = bubble.TaskStatus{Phase: "error", Message: translate.UserMessage(err)}
+	}
+	if status.Message != "" {
+		text = ""
+	}
+	if sel.ClipboardNotRestored && !minimal {
+		// Keep the reason translation stopped alongside the clipboard notice.
+		if status.Message != "" {
+			status.Message += "\n"
+		}
+		status.Message += "剪贴板未能完整还原，粘贴时请留意内容"
+	}
+	return text, status
+}
+
+func selectionFeedback(err error, minimal bool) bubble.TaskStatus {
+	if message := platform.PermissionMessage(err); message != "" {
+		return bubble.TaskStatus{Phase: "error", Message: message}
 	}
 	switch {
+	case errors.Is(err, selection.ErrClipboardCopySkipped):
+		return bubble.TaskStatus{Phase: bubble.PhaseScreenshotRetry, Message: "为保留剪贴板内容，已跳过本次划词"}
 	case errors.Is(err, selection.ErrSelfWindow):
-		return "请先在其他应用中选中文字"
+		return bubble.TaskStatus{Phase: "error", Message: "请先在其他应用中选中文字"}
 	case errors.Is(err, selection.ErrShortcutHeld):
-		return "请松开快捷键和鼠标按键后重试"
+		return bubble.TaskStatus{Phase: "error", Message: "请松开快捷键和鼠标按键后重试"}
 	case errors.Is(err, selection.ErrNoSelection):
-		return "请重新选中文字后重试"
+		return bubble.TaskStatus{Phase: "error", Message: "请先选中文字再试"}
+	case errors.Is(err, selection.ErrProtectedSelection):
+		return bubble.TaskStatus{Phase: "error", Message: selection.ErrProtectedSelection.Error()}
+	case errors.Is(err, selection.ErrSourceChanged), errors.Is(err, context.Canceled):
+		return bubble.TaskStatus{Phase: "error", Message: "读取选中的文字时被中断，请重试"}
 	case errors.Is(err, context.DeadlineExceeded):
-		return "读取选中文字超时，请重试"
+		return bubble.TaskStatus{Phase: bubble.PhaseScreenshotRetry, Message: "读取选中文字超时，请重试"}
 	default:
-		return "这次没能读取选中的文字，可以试试截图翻译"
+		if minimal {
+			return bubble.TaskStatus{Phase: bubble.PhaseScreenshotRetry, Message: "未能读取选中的文字，可以试试截图翻译"}
+		}
+		return bubble.TaskStatus{Phase: bubble.PhaseScreenshotRetry, Message: "未能读取选中的文字"}
 	}
 }
 

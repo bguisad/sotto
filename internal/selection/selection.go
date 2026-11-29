@@ -54,16 +54,20 @@ type Selection struct {
 	HasRect bool
 	// Via is the path that produced it: "uia", "ax", or "clipboard".
 	Via string
+	// ClipboardNotRestored records a skipped or incomplete write-back, even for a non-text copy.
+	ClipboardNotRestored bool
 }
 
 // The errors Grab reports.
 var (
 	// ErrNoSelection: nothing was selected, or the foreground app
 	// ignored the simulated copy.
-	ErrNoSelection     = errors.New("no text selected")
-	ErrSourceChanged   = errors.New("selection source changed")
-	ErrShortcutHeld    = errors.New("keys or mouse buttons still held")
-	ErrClipboardUnsafe = errors.New("clipboard cannot be safely preserved")
+	ErrNoSelection          = errors.New("no text selected")
+	ErrSourceChanged        = errors.New("selection source changed")
+	ErrShortcutHeld         = errors.New("keys or mouse buttons still held")
+	ErrClipboardUnsafe      = errors.New("clipboard cannot be safely preserved")
+	ErrClipboardCopySkipped = errors.New("simulated copy skipped to preserve clipboard")
+	ErrProtectedSelection   = errors.New("当前输入受保护，无法读取选中的文字")
 	// ErrSelfWindow: the foreground window is the app's own, whose
 	// selection is not what a hotkey means to grab.
 	ErrSelfWindow = errors.New("the foreground window is the app's own")
@@ -71,10 +75,7 @@ var (
 	ErrUnsupported = errors.New("selection is not supported on this platform")
 )
 
-var (
-	errTrySelectionParent = errors.New("native element does not expose selected text")
-	errProtectedSelection = errors.New("无法读取安全输入框中的内容")
-)
+var errTrySelectionParent = errors.New("native element does not expose selected text")
 
 // readSelectionParents starts only after the focused node misses. Keep each
 // acquired parent alive until the walk has advanced past it.
@@ -150,13 +151,13 @@ func GrabClipboard(ctx context.Context) (Selection, error) {
 }
 
 // Prepare captures the source on the UI thread for a shortcut-triggered read.
-func Prepare(shortcut string) func(context.Context) (Selection, error) {
-	read, _ := prepare(shortcut, true)
+func Prepare(shortcut string, protectClipboard bool) func(context.Context) (Selection, error) {
+	read, _ := prepare(shortcut, true, protectClipboard)
 	return read
 }
 
 // PreparePassive uses the same read as the shortcut, without prompting for
 // permission. The caller can check the captured source again after the read.
-func PreparePassive() (read func(context.Context) (Selection, error), check func(context.Context) error) {
-	return prepare("", false)
+func PreparePassive(protectClipboard bool) (read func(context.Context) (Selection, error), check func(context.Context) error) {
+	return prepare("", false, protectClipboard)
 }
