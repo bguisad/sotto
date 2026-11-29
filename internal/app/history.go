@@ -68,7 +68,7 @@ func (a *application) startHistory(cfg config.HistorySettings) {
 func (a *application) initializeHistory(ctx context.Context) error {
 	a.configWriteMu.Lock()
 	defer a.configWriteMu.Unlock()
-	if a.history.IsOpen() {
+	if a.history.Initialized() {
 		return nil
 	}
 	if !a.fallbackSettings {
@@ -127,6 +127,10 @@ func (a *application) updateHistorySettings(settings config.HistorySettings, app
 		a.applySettings(cfg)
 	}
 	return err
+}
+
+func (a *application) clearHistory() error {
+	return a.history.Clear(context.Background())
 }
 
 func (a *application) beginHistory(original string, request translate.Request, order []string) *history.Request {
@@ -309,7 +313,6 @@ func prepareHistoryRequest(entry history.Entry, provider string, cfg config.Sett
 }
 
 func (a *application) retranslateHistory(ctx context.Context, selected history.Entry, provider string) (historyview.RetryResult, error) {
-	defer a.idleMemory.begin(true)()
 	cfg := a.settings()
 	if !slices.Contains(enabledHistoryProviders(cfg.Services), provider) {
 		return historyview.RetryResult{}, errors.New("请在设置里启用此翻译源后重试")

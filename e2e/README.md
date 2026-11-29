@@ -10,6 +10,15 @@ For subsystem architectures and platform integration details, see [Windows Archi
 
 Tester does not create native windows; symbol loading does not prove actual selection capture or screen capture. Cross-compilation is not platform test execution. Default tests do not synthesize input, modify the general pasteboard, or capture the actual screen.
 
+## Idle resource acceptance
+
+Repeat on Windows and macOS using the same settings and the [default idle deadlines](../docs/resource-lifecycle.md#idle-release). Sample the same process at startup, after feature use, shortly after the idle deadline, and again a few minutes later without new input. On Windows record private working set and commit size, and sample the PowerShell worker separately if it starts. On macOS record the Activity Monitor memory footprint.
+
+- Enable the offline dictionary and look up an English word. Look up an unlisted English word before the first deadline, wait just over five minutes from that miss, then look up the original word again and compare the pronunciation and definitions. The [dictionary regression test](../internal/translate/dictionary_test.go) checks expiry and index rebuild directly.
+- Enable the selection button. Show it, hide it, and wait for its deadline. Select new text and click the button. Verify the pointer placement and the translated selection. Repeat with the button visible across the previous deadline.
+- Dismiss the unpinned translation bubble. Translate again before its deadline and verify that the bubble stays visible across the previous deadline. Dismiss it again, wait past the deadline, and verify that the next translation can create a new bubble.
+- Play an utterance longer than the speech idle interval. Let it finish, wait a little past the deadline, and play another. Check for uninterrupted playback and correct voice selection after restart.
+
 ## Translation History
 
 Run the SQLite acceptance cases and the native UI Tester on the host. The tests use temporary history databases and a fake clipboard.
@@ -29,6 +38,7 @@ MYGO_NATIVE_SQLITECORE="$PWD/build/darwin-arm64/Sotto.app/Contents/Resources/lib
 On Windows, verify the architecture-specific package includes `Sqlitecore.dll` beside `Sotto.exe`. With that package on an interactive Windows desktop, check history creation and readback after restart.
 
 - In an external editor, translate at least two entries. Open **翻译历史** from the tray/menu bar and a global shortcut; press the shortcut again while open to confirm it closes and returns focus. Verify the panel shortcut likewise closes a visible transient input panel (without closing pinned, selection, or OCR bubbles).
+- Dismiss all Sotto windows after recording a translation. With Sotto in the tray, check that its process still has `sotto.db` open using Process Explorer on Windows or `lsof` on macOS. Reopen history and copy the saved result. Disable recording and confirm earlier entries remain accessible.
 - Type a search quickly and press Enter before the filter settles: it must not copy a result from the previous query. Search for a phrase found only in a later provider's translation, clear search via its `×` button, use Up/Down to select an original, and press Enter. Verify history closes, focus returns to the editor, and pasting yields the first stored provider's complete translation (including newlines).
 - Look up a word for which **有道查词与翻译** returns both pronunciations, and verify both appear and copy from history. Play source, translation, and dictionary headword audio via the speaker buttons, and confirm switching or dismissing mid-speech behaves cleanly.
 - Open history across multiple displays (including displays left/above primary and mixed scales) to confirm placement and saved-bounds preservation. Check the borderless search bar at the top: drag blank space around search to move, resize from edges, and close via the `×` button without changing the clipboard.
@@ -68,12 +78,13 @@ On each desktop platform, verify the following for **简约翻译模式**.
 
 On an interactive Windows desktop, the native first-frame regression test opens a short translation near the bottom of the work area and checks that the card appears with input enabled and without taking focus.
 
-```bash
-SOTTO_DESKTOP=1 CGO_ENABLED=0 GOFLAGS=-tags=mygo_nowebview go test ./internal/ui/overlay -run '^TestOverlayAppearsNearWorkAreaBottom$' -v
+```powershell
+$env:SOTTO_DESKTOP = "1"
+$env:CGO_ENABLED = "0"
+go test -tags mygo_nowebview ./internal/ui/overlay -run '^TestOverlayAppearsNearWorkAreaBottom$' -v
+Remove-Item Env:SOTTO_DESKTOP
 ```
 
 Regular Windows CI runs noninteractive tests, ONNX runtime/model preflight, repeated WinRT worker requests, e2e vet, and DPI initialization checks on x64. It builds both Windows architectures without installers, checks the OCR assets, and scans the executables for the WebView2 loader marker. Regular macOS CI runs noninteractive tests, native image conversion, Vision recognition, and isolated pasteboard tests. It builds and verifies an ad-hoc signed app and DMG and checks that Windows OCR assets are excluded. Full desktop acceptance requires an interactive session, the appropriate permissions, and hardware.
 
-The maintainer previously confirmed Windows and macOS desktop acceptance. See [Windows acceptance](windows.md) and [macOS acceptance](macos.md) for the regression procedures to run after relevant changes.
-
-Environment-variable examples in build and verification commands use POSIX shell syntax. In PowerShell, set `$env:NAME="value"` and run the command separately.
+For POSIX shell examples on Windows, set each variable separately in PowerShell with `$env:NAME = "value"` before running the command.

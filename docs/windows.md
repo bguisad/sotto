@@ -137,7 +137,7 @@ Dual-engine architecture for Windows offline recognition:
 - **CPU Inference**: Directly loads CPU-optimized ONNX Runtime DLLs (`onnxruntime.dll` and `onnxruntime_providers_shared.dll`) dynamically via `purego`.
 - **Models**: Uses RapidOCR v3.10.0 distributed PP-OCRv6 small models (`det.onnx`, `rec.onnx`, and `ppocr_keys.txt`), covering 50 languages.
 - **Packaging**: MyGo builds place the models and architecture-specific DLLs into `ocr/` beside `Sotto.exe` (`resources/windows-amd64/ocr` or `resources/windows-arm64/ocr`).
-- **Zero-Copy Tensor Borrowing**: Native model output tensors are consumed directly during callback execution before releasing `OrtValue`, avoiding full tensor copy overhead.
+- The pipeline consumes native model outputs directly to avoid full tensor copies. See [tensor ownership](resource-lifecycle.md#capture-and-ocr).
 
 ### Fallback: Windows.Media.Ocr (WinRT)
 
@@ -146,10 +146,7 @@ Dual-engine architecture for Windows offline recognition:
 
 ### Idle Resource Lifecycle
 
-- **PP-OCR**: Model sessions are closed and recognizer/dictionary references are dropped after **5 minutes** idle, measured from actual request completion. The shared ONNX Runtime stays loaded; this does not guarantee a particular working-set reduction.
-- **Windows OCR**: PowerShell worker process terminates after **30 seconds** of idle time.
-- Both engines share a unified admission gate and reload transparently on the next request.
-- Detailed memory benchmarking protocols and model hash verification are documented in [resources/windows/ocr/README.md](../resources/windows/ocr/README.md).
+See the [runtime resource lifecycle](resource-lifecycle.md) for shared defaults and [Windows OCR deadlines](resource-lifecycle.md#windows-ocr-deadlines) for the admission gate and timeout overrides. The [OCR resource guide](../resources/windows/ocr/README.md) covers memory benchmarking and model hash verification.
 
 ---
 
@@ -158,6 +155,7 @@ Dual-engine architecture for Windows offline recognition:
 - **Speech Synthesis (`internal/speech/sapi_windows.go`)**:
   - Uses Windows SAPI via `SAPI.SpVoice` through COM dispatch (`github.com/go-ole/go-ole`).
   - Executed on a thread locked with `runtime.LockOSThread()`.
+  - See [speech idle release](resource-lifecycle.md#idle-release) for voice and COM cleanup.
   - Supports asynchronous speech with `speakAsync` and purges previous speech queues on new requests.
 - **Credential Storage (`internal/keys`)**:
   - API keys are encrypted and stored in the **Windows Credential Manager** via `mygo.Secrets`. No plain-text secrets are stored in settings JSON.

@@ -118,9 +118,9 @@ func entryFromRow(r []any) Entry {
 }
 
 func (s *Store) query(ctx context.Context, sql string, args ...any) ([][]any, error) {
-	db := s.db.Load()
-	if db == nil {
-		return nil, ErrUnavailable
+	db, err := s.connection()
+	if err != nil {
+		return nil, err
 	}
 	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
@@ -327,9 +327,9 @@ func (s *Store) CopyText(ctx context.Context, id int64, provider string) (string
 }
 
 func (s *Store) Count(ctx context.Context) (int64, error) {
-	db := s.db.Load()
-	if db == nil {
-		return 0, ErrUnavailable
+	db, err := s.connection()
+	if err != nil {
+		return 0, err
 	}
 	return scalar(ctx, db, "SELECT count(*) FROM history_entry")
 }

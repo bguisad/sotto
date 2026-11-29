@@ -122,7 +122,7 @@ func Open(ctx context.Context, dir string, policy Policy, now func() time.Time) 
 	return s, nil
 }
 
-func (s *Store) IsOpen() bool { return s.db.Load() != nil }
+func (s *Store) Initialized() bool { return s.db.Load() != nil }
 
 func (s *Store) Initialize(ctx context.Context, dir string, policy Policy) error {
 	s.writes.Lock()
@@ -130,22 +130,15 @@ func (s *Store) Initialize(ctx context.Context, dir string, policy Policy) error
 	if s.closed {
 		return ErrUnavailable
 	}
-	if s.db.Load() != nil {
+	if s.Initialized() {
 		return nil
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create history directory: %w", err)
 	}
 	path := filepath.Join(dir, Filename)
-	if err := prepareHistoryFile(path); err != nil {
-		return fmt.Errorf("secure history database: %w", err)
-	}
-	db, err := sqlite.Open(ctx, path, sqlite.OpenOptions{})
+	db, err := openHistoryDB(ctx, path)
 	if err != nil {
-		return fmt.Errorf("open history database: %w", err)
-	}
-	if err := migrate(ctx, db); err != nil {
-		_ = db.Close()
 		return err
 	}
 	latest, err := scalar(ctx, db, "SELECT COALESCE(MAX(changed_revision), 0) FROM history_entry")
@@ -167,10 +160,33 @@ func (s *Store) Initialize(ctx context.Context, dir string, policy Policy) error
 	return nil
 }
 
+func openHistoryDB(ctx context.Context, path string) (*sqlite.DB, error) {
+	if err := prepareHistoryFile(path); err != nil {
+		return nil, fmt.Errorf("secure history database: %w", err)
+	}
+	db, err := sqlite.Open(ctx, path, sqlite.OpenOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("open history database: %w", err)
+	}
+	if err := migrate(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func (s *Store) connection() (*sqlite.DB, error) {
+	if db := s.db.Load(); db != nil {
+		return db, nil
+	}
+	return nil, ErrUnavailable
+}
+
 func (s *Store) Close() error {
 	s.writes.Lock()
 	defer s.writes.Unlock()
 	s.closed = true
+	// At shutdown SQLite can interrupt a running query and wake queued readers.
 	if db := s.db.Swap(nil); db != nil {
 		return db.Close()
 	}
@@ -263,9 +279,9 @@ func (s *Store) Record(ctx context.Context, r *Request, provider, text string, r
 	if previous.ms == r.at && previous.sequence > r.seq {
 		return false, nil
 	}
-	db := s.db.Load()
-	if db == nil {
-		return false, ErrUnavailable
+	db, err := s.connection()
+	if err != nil {
+		return false, err
 	}
 	rank := slices.Index(r.order, provider)
 	if rank < 0 {
@@ -314,9 +330,9 @@ func (s *Store) Delete(ctx context.Context, id int64) error {
 func (s *Store) Clear(ctx context.Context) error {
 	s.writes.Lock()
 	defer s.writes.Unlock()
-	db := s.db.Load()
-	if db == nil {
-		return ErrUnavailable
+	db, err := s.connection()
+	if err != nil {
+		return err
 	}
 	if _, err := db.Execute(ctx, "DELETE FROM history_entry"); err != nil {
 		return fmt.Errorf("clear translation history: %w", err)
@@ -334,8 +350,8 @@ func (s *Store) Clear(ctx context.Context) error {
 func (s *Store) UpdatePolicy(ctx context.Context, policy Policy, approved int64, persist func() error) error {
 	s.writes.Lock()
 	defer s.writes.Unlock()
-	db := s.db.Load()
 	retentionChanged := s.policy.Days != policy.Days
+	db := s.db.Load()
 	checkTime := s.now()
 	if retentionChanged && policy.Days > 0 && (s.policy.Days == 0 || policy.Days < s.policy.Days) {
 		if db == nil {
@@ -359,7 +375,7 @@ func (s *Store) UpdatePolicy(ctx context.Context, policy Policy, approved int64,
 	}
 	s.enabled = policy.Enabled
 	s.stateMu.Unlock()
-	if retentionChanged && db != nil {
+	if retentionChanged && policy.Days > 0 && db != nil {
 		// Use the confirmed cutoff even if saving preferences crossed a time boundary.
 		return s.prune(ctx, db, checkTime)
 	}
@@ -369,10 +385,11 @@ func (s *Store) UpdatePolicy(ctx context.Context, policy Policy, approved int64,
 func (s *Store) Cleanup(ctx context.Context) error {
 	s.writes.Lock()
 	defer s.writes.Unlock()
-	if db := s.db.Load(); db != nil {
-		return s.prune(ctx, db, s.now())
+	db, err := s.connection()
+	if err != nil {
+		return err
 	}
-	return ErrUnavailable
+	return s.prune(ctx, db, s.now())
 }
 
 func (s *Store) prune(ctx context.Context, db *sqlite.DB, now time.Time) error {

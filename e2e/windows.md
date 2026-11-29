@@ -1,6 +1,6 @@
 # Windows Desktop Acceptance
 
-Windows manual desktop acceptance has been completed as confirmed by the maintainer. The checklist below remains the procedure for future regression checks. The procedures below are Windows-specific. For the subsystem architecture and Win32/COM platform integration, see [Windows Architecture](../docs/windows.md).
+The checklist below covers Windows desktop regression checks. See [Windows Architecture](../docs/windows.md) for the Win32 and COM integration.
 
 Drive the **built production executable** as a user would: synthesize global hotkeys and inspect windows, focus, and blur. All checks use direct Win32 calls (`x/sys`), without relying on window titles or screenshots.
 
@@ -8,9 +8,10 @@ Drive the **built production executable** as a user would: synthesize global hot
 
 Run from the repository root in an interactive Windows desktop session. The smoke harness launches the x64 `build/windows-amd64/Sotto.exe` with the OCR assets beside it.
 
-```bash
+```powershell
+$env:CGO_ENABLED = "0"
 bun run build:win:x64 -skip-installer
-CGO_ENABLED=0 go test -tags e2e,mygo_nowebview ./e2e/ -v
+go test -tags e2e,mygo_nowebview ./e2e/ -v
 ```
 
 ## Coverage
@@ -59,6 +60,8 @@ After an interrupted capture, verify that the next shortcut and the manual input
 - Check UIA logs for `empty`, `miss`, `timeout`, `slot_busy`, `breaker_open`, and late worker returns. Keep one process running to verify that a blocked worker prevents further COM calls.
 - For clipboard failures, check the stage, format ID/name, size or budget, and timing. Logs should omit clipboard content. For a copy without restoration, save the source → UIA → clipboard → end trace and identify both the app supplying the selection and the app that supplied the original clipboard.
 
+For idle resource checks, see [the shared acceptance procedure](README.md#idle-resource-acceptance).
+
 ## Manual Native Screenshot Acceptance and Measurement
 
 Pure logic and `ui.NewTester` cover selection gestures, cancellation, stale tasks, and cropping the same pixels displayed in the preview. Tester cannot replace actual Windows composition and multi-display validation.
@@ -69,7 +72,7 @@ Pure logic and `ui.NewTester` cover selection gestures, cancellation, stale task
 - While dragging a selection, press the screenshot shortcut again. The replacement preview and crop contain no trace of the first overlay. Press Esc before a slow snapshot opens and confirm no overlay appears later.
 - Repeatedly trigger screenshots, invoke input/selection during capture, switch apps, lose pointer capture, and use Alt+F4. End the current unpinned bubble session; cancellation must not submit OCR or create stale ghost windows. Cross-display focus changes and startup must not cause unintended hiding.
 - Disconnect a display or change resolution/layout/scaling during selection. Pending snapshots and active selections are canceled. Reopening uses the current layout.
-- After selection, the crop contains no selection tint, border, or size label. Real Chinese/English recognition, system fallback, and OCR's 5-minute idle release continue working.
+- After selection, the crop contains no selection tint, border, or size label. Verify Chinese and English recognition, system fallback, and that PP-OCR rebuilds after its [default idle deadline](../docs/resource-lifecycle.md#windows-ocr-deadlines).
 - Check border and size-label readability on light/dark desktops. Quitting from the tray must actually close all native windows.
 
 ## Manual Bubble Edge and Long-Text Acceptance
