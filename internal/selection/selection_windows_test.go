@@ -4,6 +4,7 @@ package selection
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log"
 	"strings"
@@ -118,7 +119,7 @@ func TestUIAKeepsTextWhenBoundsStall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		defer close(release)
-		sel, err := grabUIAWith(t.Context(), func(selected func(string, string)) (Selection, error) {
+		sel, err := grabUIAWith(t.Context(), nil, func(selected func(string, string)) (Selection, error) {
 			selected("selected text", "ancestor")
 			<-release
 			return Selection{Text: "selected text", Via: "uia", HasRect: true}, nil
@@ -127,6 +128,62 @@ func TestUIAKeepsTextWhenBoundsStall(t *testing.T) {
 			t.Fatalf("got %+v, %v while bounds were pending", sel, err)
 		}
 	})
+}
+
+func TestUIAGrabReturnsBeforeReadingReplacementLocation(t *testing.T) {
+	// A provider can stall on identity after it has already supplied either
+	// the selected text or the writable range needed to start a copy.
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"native text", "word"},
+		{"clipboard fallback", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				capture := make(chan Selection, 1)
+				finish := make(chan struct{})
+				want := uiaLocation{editor: "edit", offset: 8, end: 12, text: windowsRangeTextDigest("word")}
+				result, err := grabUIAWith(ctx, capture, func(selected func(string, string)) (Selection, error) {
+					sel := Selection{Via: "uia", Text: tc.text, HasRect: tc.text != ""}
+					if sel.HasRect {
+						selected(sel.Text, "focus")
+					}
+					sel.publishUIARange(capture)
+					<-finish
+					sel.uiaLocation = want
+					return sel, nil
+				})
+				cancel() // The floating button has finished its selection read.
+				close(finish)
+				if err != nil || result.Text != tc.text || result.HasRect != (tc.text != "") || result.uiaOrigin == nil {
+					t.Fatalf("lost the selection while the range was pending: %+v, %v", result, err)
+				}
+				if got := <-result.uiaOrigin; got != want {
+					t.Fatalf("lost the captured range: %+v", got)
+				}
+			})
+		})
+	}
+}
+
+func TestUIAParentSearchStopsAtProtectedOrCapturedRange(t *testing.T) {
+	// An empty Chromium child can lead to a document. A protected child or
+	// an already captured range whose position failed must end the search.
+	if !missingUIARange(Selection{}, errUIAEmpty) || !missingUIARange(Selection{}, nil) {
+		t.Fatal("empty focused child prevented checking its document")
+	}
+	if missingUIARange(Selection{}, ErrProtectedSelection) {
+		t.Fatal("searched past a protected control")
+	}
+	sel := Selection{}
+	sel.publishUIARange(make(chan Selection, 1))
+	if missingUIARange(sel, nil) {
+		t.Fatal("substituted another provider after starting clipboard copy")
+	}
 }
 
 func TestUIALogsMissingRangesSeparatelyFromEmptyText(t *testing.T) {
@@ -146,7 +203,7 @@ func TestUIALogsMissingRangesSeparatelyFromEmptyText(t *testing.T) {
 			log.SetOutput(&output)
 			t.Cleanup(func() { log.SetOutput(previous) })
 			synctest.Test(t, func(t *testing.T) {
-				_, err := grabUIAWith(WithEntry(t.Context(), 42), func(func(string, string)) (Selection, error) {
+				_, err := grabUIAWith(WithEntry(t.Context(), 42), nil, func(func(string, string)) (Selection, error) {
 					return Selection{}, tc.err
 				})
 				if !errors.Is(err, tc.err) {

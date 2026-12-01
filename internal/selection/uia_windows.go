@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
@@ -56,23 +59,34 @@ var (
 // (IUnknown's three first).
 const (
 	vtblRelease                    = 2
+	vtblUiaElementFromPoint        = 7
 	vtblUiaGetFocusedElement       = 8
 	vtblUiaGetRawViewWalker        = 16
 	vtblWalkerGetParentElement     = 3
+	vtblElementGetRuntimeID        = 4
 	vtblElementGetCurrentPatternAs = 14
 	vtblElementGetProcessID        = 20
 	vtblElementGetControlType      = 21
+	vtblElementGetIsEnabled        = 28
 	vtblElementGetIsPassword       = 35
 	vtblTextPatternGetSelection    = 5
+	vtblTextPatternDocumentRange   = 7
+	vtblRangeMoveEndpointByRange   = 15
 	vtblRangeArrayGetLength        = 3
 	vtblRangeArrayGetElement       = 4
+	vtblRangeCompareEndpoints      = 5
+	vtblRangeGetAttributeValue     = 9
 	vtblRangeGetBoundingRectangles = 10
 	vtblRangeGetText               = 12
+	vtblRangeMoveEndpointByUnit    = 14
 )
 
 const (
-	uiaTextPatternID       = 10014
-	uiaWindowControlTypeID = 50032
+	uiaTextPatternID         = 10014
+	uiaWindowControlTypeID   = 50032
+	uiaEditControlTypeID     = 50004
+	uiaDocumentControlTypeID = 50030
+	uiaIsReadOnlyAttributeID = 40015
 )
 
 var (
@@ -129,22 +143,60 @@ func (b *uiaBreaker) noteAnswer() {
 
 func grabUIA(ctx context.Context) (Selection, error) {
 	hwnd, pid, _ := foregroundWindow()
-	sel, err := grabUIAFrom(ctx, pid)
+	sel, err := grabUIAFrom(ctx, pid, nil)
 	if !sameForeground(hwnd, pid) {
 		return Selection{}, fmt.Errorf("foreground after UIA: %w", ErrSourceChanged)
 	}
 	return sel, err
 }
 
-func grabUIAFrom(ctx context.Context, pid uint32) (Selection, error) {
+func grabUIAFrom(ctx context.Context, pid uint32, capture chan Selection) (Selection, error) {
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	return grabUIAWith(ctx, func(selected func(string, string)) (Selection, error) {
-		return uiaGrabThread(workerCtx, pid, selected)
+	return grabUIAWith(ctx, capture, func(selected func(string, string)) (Selection, error) {
+		return uiaGrabThread(workerCtx, pid, selected, nil, capture)
 	})
 }
 
-func grabUIAWith(ctx context.Context, read func(func(string, string)) (Selection, error)) (sel Selection, err error) {
+type uiaReplacementRead struct {
+	previewEditor string
+	point         uintptr
+	inserted      string
+	allowTextless bool
+}
+
+// A replacement probe uses the same MTA admission slot but never queues or
+// opens the normal grab's circuit breaker.
+func readUIAReplacement(ctx context.Context, pid uint32, read uiaReplacementRead) (Selection, error) {
+	if err := ctx.Err(); err != nil {
+		return Selection{}, err
+	}
+	select {
+	case <-uiaMu:
+	default:
+		return Selection{}, errUIASkipped
+	}
+	type answer struct {
+		sel Selection
+		err error
+	}
+	result := make(chan answer, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		sel, err := uiaGrabThread(ctx, pid, func(string, string) {}, &read, nil)
+		uiaMu <- struct{}{}
+		result <- answer{sel, err}
+	}()
+	select {
+	case a := <-result:
+		return a.sel, a.err
+	case <-ctx.Done():
+		return Selection{}, ctx.Err()
+	}
+}
+
+func grabUIAWith(ctx context.Context, capture <-chan Selection, read func(func(string, string)) (Selection, error)) (sel Selection, err error) {
 	started, outcome, hit := time.Now(), "canceled", "none"
 	callID := uiaCallID.Add(1)
 	defer func() {
@@ -191,9 +243,13 @@ func grabUIAWith(ctx context.Context, read func(func(string, string)) (Selection
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		defer func() { uiaMu <- struct{}{} }()
 		started := time.Now()
 		sel, err := read(func(text, hit string) { selected.Store(&nativeText{text, hit}) })
+		uiaMu <- struct{}{}
+		if sel.uiaOrigin != nil {
+			// A ready origin also means the validation can acquire the MTA slot.
+			sel.uiaOrigin <- sel.uiaLocation
+		}
 		// Keep a separate worker line only for calls that outlast the UIA budget.
 		if elapsed := time.Since(started); elapsed >= uiaTimeout {
 			logSelection(ctx, "event=native_worker backend=uia call=%d outcome=returned elapsed=%s err=%v", callID, elapsed.Round(time.Millisecond), err)
@@ -203,6 +259,13 @@ func grabUIAWith(ctx context.Context, read func(func(string, string)) (Selection
 	timer := time.NewTimer(uiaTimeout)
 	defer timer.Stop()
 	select {
+	case sel := <-capture:
+		breaker.noteAnswer()
+		outcome = "no_text"
+		if sel.Text != "" {
+			outcome, hit = "selected", selected.Load().hit
+		}
+		return sel, nil
 	case a := <-ch:
 		breaker.noteAnswer()
 		switch {
@@ -244,7 +307,7 @@ func grabUIAWith(ctx context.Context, read func(func(string, string)) (Selection
 
 // uiaGrabThread runs on its own thread: a UIA client must join the MTA,
 // and a fresh thread per grab keeps a hung call from blocking the next.
-func uiaGrabThread(ctx context.Context, pid uint32, selected func(string, string)) (Selection, error) {
+func uiaGrabThread(ctx context.Context, pid uint32, selected func(string, string), replacement *uiaReplacementRead, capture chan<- Selection) (Selection, error) {
 	// COINIT_MULTITHREADED = 0: the apartment UIA clients want, which
 	// needs no message pump.
 	if err := ole.CoInitializeEx(0, 0); err != nil {
@@ -260,22 +323,38 @@ func uiaGrabThread(ctx context.Context, pid uint32, selected func(string, string
 	defer comCall(auto, vtblRelease)
 
 	var elem unsafe.Pointer
-	if err := comCall(auto, vtblUiaGetFocusedElement, uintptr(unsafe.Pointer(&elem))); err != nil {
+	if replacement != nil && replacement.point != 0 {
+		if err := comCall(auto, vtblUiaElementFromPoint, replacement.point, uintptr(unsafe.Pointer(&elem))); err != nil {
+			return Selection{}, fmt.Errorf("uia: ElementFromPoint: %w", err)
+		}
+	} else if err := comCall(auto, vtblUiaGetFocusedElement, uintptr(unsafe.Pointer(&elem))); err != nil {
 		return Selection{}, fmt.Errorf("uia: GetFocusedElement: %w", err)
 	}
 	if elem == nil {
 		return Selection{}, errUIAMiss
 	}
 	defer comCall(elem, vtblRelease)
+	if replacement != nil && !uiaOwnedBy(elem, pid) {
+		return Selection{}, ErrSourceChanged
+	}
 	hit := "focus"
 	read := func(ctx context.Context, node unsafe.Pointer) (Selection, error) {
 		if err := ctx.Err(); err != nil {
 			return Selection{}, err
 		}
-		return uiaElementSelection(node, func(text string) { selected(text, hit) })
+		sel, err := uiaElementSelection(node, func(text string) { selected(text, hit) }, replacement, capture)
+		if replacement != nil && missingUIARange(sel, err) {
+			return Selection{}, errTrySelectionParent
+		}
+		return sel, err
 	}
 	sel, err := read(ctx, elem)
-	if err != errTrySelectionParent {
+	// Keep the existing clipboard read when the focused provider answered
+	// empty. A writable ancestor can still supply the range for replacement.
+	seekClipboardRange := capture != nil && replacement == nil && missingUIARange(sel, err)
+	if seekClipboardRange {
+		replacement = &uiaReplacementRead{allowTextless: true}
+	} else if err != errTrySelectionParent {
 		return sel, err
 	}
 	if ctx.Err() != nil || !uiaOwnedBy(elem, pid) {
@@ -298,7 +377,16 @@ func uiaGrabThread(ctx context.Context, pid uint32, selected func(string, string
 	if err == errTrySelectionParent {
 		err = errUIAPatternMissing
 	}
+	if seekClipboardRange {
+		sel.Text = ""
+	}
 	return sel, err
+}
+
+// A published range belongs to the selected provider even if its position
+// later proves unreadable. Never substitute another provider after capture.
+func missingUIARange(sel Selection, err error) bool {
+	return errors.Is(err, errUIAEmpty) || (err == nil && sel.Text == "" && sel.uiaOrigin == nil && sel.uiaLocation.editor == "")
 }
 
 func uiaOwnedBy(elem unsafe.Pointer, pid uint32) bool {
@@ -320,7 +408,7 @@ func uiaSelectionParent(walker, node unsafe.Pointer, pid uint32) unsafe.Pointer 
 	return nil
 }
 
-func uiaElementSelection(elem unsafe.Pointer, selected func(string)) (Selection, error) {
+func uiaElementSelection(elem unsafe.Pointer, selected func(string), replacement *uiaReplacementRead, capture chan<- Selection) (Selection, error) {
 	var password int32
 	if err := comCall(elem, vtblElementGetIsPassword, uintptr(unsafe.Pointer(&password))); err != nil {
 		return Selection{}, errUIAMiss
@@ -350,6 +438,9 @@ func uiaElementSelection(elem unsafe.Pointer, selected func(string)) (Selection,
 	if length == 0 {
 		return Selection{}, errUIAEmpty
 	}
+	if replacement != nil && length != 1 {
+		return Selection{}, ErrSourceChanged
+	}
 
 	sel := Selection{Via: "uia"}
 	for i := int32(0); i < length && sel.Text == ""; i++ {
@@ -358,10 +449,56 @@ func uiaElementSelection(elem unsafe.Pointer, selected func(string)) (Selection,
 			continue
 		}
 		text, ok := rangeText(r)
+		if replacement != nil && replacement.inserted != "" && text == "" {
+			// After Paste, most editors collapse the selection to a caret.
+			var order, moved int32
+			count := utf16Length(replacement.inserted)
+			if comCall(r, vtblRangeCompareEndpoints, 0, uintptr(r), 1, uintptr(unsafe.Pointer(&order))) == nil && order == 0 &&
+				comCall(r, vtblRangeMoveEndpointByUnit, 0, 0, uintptr(-count), uintptr(unsafe.Pointer(&moved))) == nil {
+				text, ok = rangeText(r)
+			}
+		}
+		captureFallback := capture != nil && length == 1 && ok && text == ""
+		if captureFallback || (replacement != nil && replacement.allowTextless) {
+			var order int32
+			if comCall(r, vtblRangeCompareEndpoints, 0, uintptr(r), 1, uintptr(unsafe.Pointer(&order))) == nil && order < 0 {
+				if !uiaWritable(elem, r) {
+					comCall(r, vtblRelease)
+					return Selection{}, ErrNoSelection
+				}
+				if capture != nil {
+					// A single writable range commits the grab to this provider.
+					// Copy may now overlap reading its endpoints and text digest.
+					sel.publishUIARange(capture)
+				}
+				sel.uiaLocation = uiaRangeLocation(elem, pattern, r, true)
+				if capture != nil || sel.uiaLocation.editor != "" {
+					sel.Text = text
+					comCall(r, vtblRelease)
+					return sel, nil
+				}
+			}
+		}
+		if replacement != nil && ok && text != "" && !uiaWritable(elem, r) {
+			comCall(r, vtblRelease)
+			return Selection{}, ErrNoSelection
+		}
+
 		if ok && strings.TrimSpace(text) != "" {
-			selected(text)
 			sel.Text = text
-			sel.Rect, sel.HasRect = rangeFirstRect(r)
+			if replacement != nil {
+				sel.uiaLocation = uiaRangeLocation(elem, pattern, r, false)
+				if replacement.previewEditor != "" && replacement.previewEditor != sel.uiaLocation.editor {
+					sel.Rect, sel.HasRect, _ = rangeFirstRect(r)
+				}
+			} else {
+				selected(text)
+				sel.Rect, sel.HasRect, sel.uiaPoint = rangeFirstRect(r)
+				if capture != nil && length == 1 && sel.HasRect {
+					sel.publishUIARange(capture)
+					sel.uiaLocation = uiaRangeLocation(elem, pattern, r, false)
+				}
+			}
 		}
 		comCall(r, vtblRelease)
 	}
@@ -375,42 +512,150 @@ func uiaElementSelection(elem unsafe.Pointer, selected func(string)) (Selection,
 	return sel, nil
 }
 
-// rangeText reads an ITextRange's text, or reports that it has none.
+func (s *Selection) publishUIARange(capture chan<- Selection) {
+	s.uiaOrigin = make(chan uiaLocation, 1)
+	capture <- *s
+}
+
+func uiaWritable(elem, textRange unsafe.Pointer) bool {
+	var role, enabled int32
+	if comCall(elem, vtblElementGetControlType, uintptr(unsafe.Pointer(&role))) != nil ||
+		(role != uiaEditControlTypeID && role != uiaDocumentControlTypeID) ||
+		comCall(elem, vtblElementGetIsEnabled, uintptr(unsafe.Pointer(&enabled))) != nil || enabled == 0 {
+		return false
+	}
+	var readOnly ole.VARIANT
+	defer readOnly.Clear()
+	return comCall(textRange, vtblRangeGetAttributeValue, uiaIsReadOnlyAttributeID, uintptr(unsafe.Pointer(&readOnly))) == nil &&
+		readOnly.VT == ole.VT_BOOL && readOnly.Val == 0
+}
+
+// Use the length of the document prefix as the UTF-16 offset. When the
+// provider omits the selection text, also check its end and document text.
+func uiaRangeLocation(elem, pattern, textRange unsafe.Pointer, bothEndpoints bool) uiaLocation {
+	var prefix unsafe.Pointer
+	if comCall(pattern, vtblTextPatternDocumentRange, uintptr(unsafe.Pointer(&prefix))) != nil || prefix == nil {
+		return uiaLocation{}
+	}
+	defer comCall(prefix, vtblRelease)
+	startPrefix := uiaPrefixText(prefix, textRange, 0)
+	if startPrefix == nil {
+		return uiaLocation{}
+	}
+	start := ole.SysStringLen(startPrefix)
+	ole.SysFreeString(startPrefix)
+	location := uiaLocation{offset: start}
+	if bothEndpoints {
+		// A zero-length prefix must be a caret at the start of the document.
+		var order int32
+		if start == 0 && (comCall(prefix, vtblRangeCompareEndpoints, 0, uintptr(prefix), 1, uintptr(unsafe.Pointer(&order))) != nil || order != 0) {
+			return uiaLocation{}
+		}
+		endPrefix := uiaPrefixText(prefix, textRange, 1)
+		if endPrefix == nil {
+			return uiaLocation{}
+		}
+		defer ole.SysFreeString(endPrefix)
+		end := ole.SysStringLen(endPrefix)
+		if end <= start {
+			return uiaLocation{}
+		}
+		location.end = end
+		units := unsafe.Slice((*uint16)(unsafe.Pointer(endPrefix)), end)
+		location.text = windowsRangeTextDigest(string(utf16.Decode(units[start:])))
+	}
+	var id unsafe.Pointer
+	if comCall(elem, vtblElementGetRuntimeID, uintptr(unsafe.Pointer(&id))) != nil || id == nil {
+		return uiaLocation{}
+	}
+	defer procSafeArrayDestroy.Call(uintptr(id))
+	var lb, ub int32
+	if hr, _, _ := procSafeArrayGetLBound.Call(uintptr(id), 1, uintptr(unsafe.Pointer(&lb))); hr != 0 {
+		return uiaLocation{}
+	}
+	if hr, _, _ := procSafeArrayGetUBound.Call(uintptr(id), 1, uintptr(unsafe.Pointer(&ub))); hr != 0 ||
+		ub < lb || int64(ub)-int64(lb) > 31 {
+		return uiaLocation{}
+	}
+	var key strings.Builder
+	for offset := int64(lb); offset <= int64(ub); offset++ {
+		index := int32(offset)
+		var part int32
+		if hr, _, _ := procSafeArrayGetElement.Call(uintptr(id), uintptr(unsafe.Pointer(&index)), uintptr(unsafe.Pointer(&part))); hr != 0 {
+			return uiaLocation{}
+		}
+		key.WriteString(strconv.FormatInt(int64(part), 10))
+		key.WriteByte('/')
+	}
+	location.editor = key.String()
+	return location
+}
+
+// uiaPrefixText returns an owned BSTR for the document prefix ending at the
+// requested endpoint. Discard potentially truncated reads.
+func uiaPrefixText(prefix, textRange unsafe.Pointer, endpoint uintptr) *int16 {
+	if comCall(prefix, vtblRangeMoveEndpointByRange, 1, uintptr(textRange), endpoint) != nil {
+		return nil
+	}
+	var value uintptr
+	if comCall(prefix, vtblRangeGetText, editTextLimit, uintptr(unsafe.Pointer(&value))) != nil || value == 0 {
+		return nil
+	}
+	bstr := (*int16)(native(value))
+	if ole.SysStringLen(bstr) >= editTextLimit {
+		ole.SysFreeString(bstr)
+		return nil
+	}
+	return bstr
+}
+
+// rangeText distinguishes an empty answer from a failed GetText call.
 func rangeText(r unsafe.Pointer) (string, bool) {
 	var bstr uintptr
-	if err := comCall(r, vtblRangeGetText, ^uintptr(0), uintptr(unsafe.Pointer(&bstr))); err != nil || bstr == 0 {
+	if comCall(r, vtblRangeGetText, ^uintptr(0), uintptr(unsafe.Pointer(&bstr))) != nil {
 		return "", false
+	}
+	if bstr == 0 {
+		return "", true
 	}
 	text := bstrText(bstr)
 	ole.SysFreeString((*int16)(native(bstr)))
-	return text, text != ""
+	return text, true
 }
 
 // Only the first rectangle anchors the bubble, even for a multiline selection.
-func rangeFirstRect(r unsafe.Pointer) (Rect, bool) {
+func rangeFirstRect(r unsafe.Pointer) (Rect, bool, uintptr) {
 	var sa unsafe.Pointer
 	if err := comCall(r, vtblRangeGetBoundingRectangles, uintptr(unsafe.Pointer(&sa))); err != nil || sa == nil {
-		return Rect{}, false
+		return Rect{}, false, 0
 	}
 	defer procSafeArrayDestroy.Call(uintptr(sa))
 	var lb, ub int32
 	if hr, _, _ := procSafeArrayGetLBound.Call(uintptr(sa), 1, uintptr(unsafe.Pointer(&lb))); hr != 0 {
-		return Rect{}, false
+		return Rect{}, false, 0
 	}
 	if hr, _, _ := procSafeArrayGetUBound.Call(uintptr(sa), 1, uintptr(unsafe.Pointer(&ub))); hr != 0 {
-		return Rect{}, false
+		return Rect{}, false, 0
 	}
 	if int64(ub)-int64(lb) < 3 {
-		return Rect{}, false
+		return Rect{}, false, 0
 	}
 	var coords [4]float64
 	for i := range coords {
 		if hr, _, _ := procSafeArrayGetElement.Call(uintptr(sa), uintptr(unsafe.Pointer(&lb)), uintptr(unsafe.Pointer(&coords[i]))); hr != 0 {
-			return Rect{}, false
+			return Rect{}, false, 0
 		}
 		lb++
 	}
-	return physRectToDIP(coords[0], coords[1], coords[2], coords[3])
+	rect, ok := physRectToDIP(coords[0], coords[1], coords[2], coords[3])
+	var point uintptr
+	if ok && coords[2] > 0 && coords[3] > 0 {
+		x, y := math.Floor(coords[0]+coords[2]/2), math.Floor(coords[1]+coords[3]/2)
+		if x >= math.MinInt32 && x <= math.MaxInt32 && y >= math.MinInt32 && y <= math.MaxInt32 {
+			point = uintptr(uint32(int32(x))) | uintptr(uint32(int32(y)))<<32
+		}
+	}
+	return rect, ok, point
 }
 
 // bstrText reads a BSTR as a Go string.

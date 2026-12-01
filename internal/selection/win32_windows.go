@@ -54,6 +54,7 @@ var (
 const (
 	vkControl = 0x11
 	vkC       = 0x43
+	vkV       = 0x56
 	vkInsert  = 0x2D
 
 	inputKeyboard  = 1
@@ -166,12 +167,16 @@ func foregroundWindow() (hwnd uintptr, pid uint32, class string) {
 		return 0, 0, ""
 	}
 	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	return hwnd, pid, windowClass(hwnd)
+}
+
+func windowClass(hwnd uintptr) string {
 	var buf [128]uint16
 	n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 	if n > 0 && n < uintptr(len(buf)) {
-		class = syscall.UTF16ToString(buf[:n])
+		return syscall.UTF16ToString(buf[:n])
 	}
-	return hwnd, pid, class
+	return ""
 }
 
 // clipboardSeq is the clipboard's change counter.
@@ -288,17 +293,36 @@ func (p *preparedClipboard) free() {
 	}
 }
 
+// Closing a write can publish more formats. Accept sequence changes only
+// while the window created for this transaction still owns the clipboard.
+func (p *preparedClipboard) ownedSequence() (uint32, error) {
+	seq := clipboardSeq()
+	owner, _, _ := procGetClipboardOwner.Call()
+	if owner != p.owner {
+		return 0, ErrSourceChanged
+	}
+	return seq, nil
+}
+
 // Caller pins the OS thread through Open/CloseClipboard and owns a real HWND.
 // A changed clipboard is deliberately untouched; all other failures are surfaced.
 func (p *preparedClipboard) restore(unchanged func() bool) error {
+	_, _, err := p.write(unchanged)
+	return err
+}
+
+// Keep the last known owned sequence for cleanup if publishing fails. A
+// paste waits for publication to settle after CloseClipboard before dispatch.
+func (p *preparedClipboard) write(unchanged func() bool) (sequence uint32, changed bool, err error) {
 	if !openClipboardFor(p.owner) {
-		return fmt.Errorf("open clipboard for restoration: clipboard remained unavailable")
+		return 0, false, fmt.Errorf("open clipboard for write: clipboard remained unavailable")
 	}
 	defer closeClipboard()
-	return restoreClipboardFormats(len(p.formats), 3, unchanged, func() error {
+	err = restoreClipboardFormats(len(p.formats), 3, unchanged, func() error {
 		if ok, _, err := procEmptyClipboard.Call(); ok == 0 {
 			return fmt.Errorf("empty clipboard: %w", err)
 		}
+		changed = true
 		return nil
 	}, func(i int) error {
 		if ok, _, err := procSetClipboardData.Call(uintptr(p.formats[i].id), p.handles[i]); ok == 0 {
@@ -307,6 +331,7 @@ func (p *preparedClipboard) restore(unchanged func() bool) error {
 		p.handles[i] = 0
 		return nil
 	})
+	return clipboardSeq(), changed, err
 }
 
 // readClipboardText returns the clipboard's Unicode text. Windows
@@ -316,6 +341,10 @@ func readClipboardText() string {
 		return ""
 	}
 	defer closeClipboard()
+	return readOpenClipboardText()
+}
+
+func readOpenClipboardText() string {
 	h, _, _ := procGetClipboardData.Call(cfUnicodeText)
 	if h == 0 {
 		return ""
