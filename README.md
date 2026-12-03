@@ -30,7 +30,7 @@
 ## Features
 
 ### 1. Dual Modes: Deep Comparison or Quiet Reading
-- Bubble Mode: Query multiple translation engines concurrently with live streaming results; fold or retry individual cards, pin the window in place, and play native system TTS.
+- Bubble Mode: Query multiple translation engines concurrently with live streaming results; fold or retry individual cards, pin the window in place, play TTS, and replace the original selected text with a click.
 - Minimal Translation Mode: Display selection and snip results as compact, text-only floating overlays right beside your target region. Multiple results coexist independently with smooth scrolling and drag-to-reposition, keeping reading and side-by-side work distraction-free—while the input shortcut still summons the full bubble anytime.
 
 ### 2. Crafted for Code & Daily Reading
@@ -50,7 +50,7 @@ Toggle engines, drag to reorder cards, or configure custom LLM endpoints right i
 
 | Category | Supported Services | Details |
 | :--- | :--- | :--- |
-| Keyless · Ready Out of the Box | Offline Dictionary, Youdao Dictionary & Translation, Bilibili (Index), Google Translate, Magpie | Offline dictionary works without network; Magpie auto-discovers local gateway models and routes |
+| Keyless · Ready Out of the Box | Offline Dictionary, Youdao Dictionary & Translation, Bilibili (Index), Google Translate, Magpie | Offline dictionary works without network, while online lookups include UK/US pronunciations and bilingual examples; Magpie auto-discovers local gateway models and routes |
 | AI LLMs | OpenAI-Compatible, SiliconFlow, Zhipu AI | Streaming responses with custom Base URLs and models (DeepSeek, Qwen, GLM, etc.) |
 | Machine Translation APIs | DeepL (Free / Pro), Volcengine (ByteDance), Baidu Translate, Tencent Cloud (TMT), Youdao, Microsoft Azure | Bring your own API keys for fast, reliable side-by-side comparison |
 
