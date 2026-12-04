@@ -21,6 +21,7 @@ import (
 	"sotto/internal/config"
 	"sotto/internal/history"
 	"sotto/internal/keys"
+	"sotto/internal/mdict"
 	"sotto/internal/translate"
 	"sotto/internal/ui/bubble"
 )
@@ -163,7 +164,7 @@ func TestRecordOnlyCopyableFinalTranslations(t *testing.T) {
 	}
 	defer store.Close()
 	a := &application{history: store}
-	order := []string{"deepl", "youdaoweb", "google"}
+	order := []string{"deepl", "youdaoweb", "google", "dictionary"}
 	req := a.beginHistory("  user_name\n", translate.Request{
 		Text: "user name", SourceLang: "auto", TargetLang: "zh-HANS",
 	}, order)
@@ -184,14 +185,19 @@ func TestRecordOnlyCopyableFinalTranslations(t *testing.T) {
 		Pronunciations: []translate.Pronunciation{{Accent: "英", IPA: "ˈjuːzə", AudioURL: "ephemeral"}, {Accent: "美", IPA: "ˈjuːzər"}},
 	}
 	a.recordTranslation(ctx, req, entry.Result("youdaoweb"))
+	a.recordTranslation(ctx, req, translate.Result{
+		Service: "dictionary", Text: "user name\n\n术语\n用户名",
+		MDict: &translate.MDictResult{Hits: []translate.MDictHit{{Word: "user name", Title: "术语", Definition: "用户名"}}},
+	})
 	a.recordTranslation(ctx, req, translate.Result{Service: "deepl", Text: "complete\nresult"})
 	rows, err := store.List(ctx, "", history.Cursor{}, 10)
 	if err != nil || len(rows) != 1 || rows[0].Text != "user_name" || rows[0].SourceLang != "auto" {
 		t.Fatalf("stored original: %+v, %v", rows, err)
 	}
 	got, err := store.Results(ctx, rows[0].ID)
-	if err != nil || len(got) != 2 || got[0].Type != history.ResultTranslation || got[0].Text != "complete\nresult" ||
-		got[1].Type != history.ResultDictionary || got[1].Text != "user\n英 /ˈjuːzə/  美 /ˈjuːzər/\n词义\n\n例句\nA user.\n一位用户。" {
+	if err != nil || len(got) != 3 || got[0].Type != history.ResultTranslation || got[0].Text != "complete\nresult" ||
+		got[1].Type != history.ResultDictionary || got[1].Text != "user\n英 /ˈjuːzə/  美 /ˈjuːzər/\n词义\n\n例句\nA user.\n一位用户。" ||
+		got[2].Type != history.ResultDictionary || got[2].Text != "user name\n本地词典：术语" {
 		t.Fatalf("copyable results: %+v, %v", got, err)
 	}
 	if err := store.Close(); err != nil {
@@ -429,10 +435,31 @@ func TestHistoryPreparedDictionaryEligibility(t *testing.T) {
 		{"getUserInfo", "get User Info", false}, {"**hello**", "hello", true},
 	} {
 		entry := history.Entry{Key: history.Key{Text: tc.source, SourceLang: "auto", TargetLang: "zh-HANS"}}
-		req, err := prepareHistoryRequest(entry, "dictionary", cfg)
+		req, err := prepareHistoryRequest(entry, "dictionary", cfg, nil)
 		if (err == nil) != tc.eligible || tc.eligible && req.Text != tc.prepared {
 			t.Errorf("%s: %+v, %v", tc.source, req, err)
 		}
+	}
+}
+
+func TestHistoryImportedDictionaryAcceptsPhrases(t *testing.T) {
+	// Retrying an imported dictionary uses the same phrase limits as the bubble.
+	path := filepath.Join(t.TempDir(), "paths.json")
+	if err := os.WriteFile(path, []byte(`[{"title":"Phrases","path":"phrases.mdx"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := mdict.OpenLibrary(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lib.Close()
+	entry := history.Entry{Key: history.Key{Text: "take off", SourceLang: "en", TargetLang: "zh-HANS"}}
+	if _, err := prepareHistoryRequest(entry, "dictionary", config.Default(), lib); err != nil {
+		t.Fatal(err)
+	}
+	entry.Text = strings.Repeat("水", 101)
+	if _, err := prepareHistoryRequest(entry, "dictionary", config.Default(), lib); err == nil || !strings.Contains(err.Error(), "单行词条") {
+		t.Fatalf("oversized entry: %v", err)
 	}
 }
 
@@ -460,5 +487,31 @@ func TestHistoryDictionaryRetranslationRejectsNonWordEntry(t *testing.T) {
 	}
 	if _, err := a.retranslateHistory(ctx, entries[0], "dictionary"); err == nil || !strings.Contains(err.Error(), "单个英文单词") {
 		t.Fatalf("dictionary retranslate on phrase = %v, want single-word error", err)
+	}
+}
+
+func TestHistoryMDictSummary(t *testing.T) {
+	// Book titles can contain newlines. Keep the book list on one line and
+	// keep full definitions out of history even when the hit list is empty.
+	for _, tc := range []struct {
+		name string
+		hits []translate.MDictHit
+		want string
+	}{
+		{"matched books", []translate.MDictHit{
+			{Word: "water", Title: "牛津\r\n高阶"}, {Word: "water", Title: "柯林斯"},
+			{Word: "water", Title: "牛津 高阶"},
+		}, "water\n本地词典：牛津 高阶、柯林斯"},
+		{"untitled", []translate.MDictHit{{Word: "water", Title: " "}}, "water\n本地词典"},
+		{"no hits", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text, kind := completedHistoryResult(translate.Result{
+				Text: "water\n\nfull definition", MDict: &translate.MDictResult{Hits: tc.hits},
+			})
+			if text != tc.want || text != "" && kind != history.ResultDictionary {
+				t.Fatalf("history result = (%q, %d), want text %q", text, kind, tc.want)
+			}
+		})
 	}
 }

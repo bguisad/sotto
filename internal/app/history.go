@@ -17,6 +17,7 @@ import (
 
 	"sotto/internal/config"
 	"sotto/internal/history"
+	"sotto/internal/mdict"
 	"sotto/internal/platform"
 	"sotto/internal/selection"
 	"sotto/internal/translate"
@@ -145,20 +146,56 @@ func (a *application) recordTranslation(ctx context.Context, request *history.Re
 		return
 	}
 	text, resultType := completedHistoryResult(result)
-	if _, err := a.history.Record(ctx, request, result.Service, text, resultType); err != nil &&
+	a.writeHistoryResult(ctx, request, result.Service, text, resultType)
+}
+
+func (a *application) writeHistoryResult(ctx context.Context, request *history.Request, service, text string, resultType history.ResultType) {
+	if _, err := a.history.Record(ctx, request, service, text, resultType); err != nil &&
 		!errors.Is(err, history.ErrUnavailable) && ctx.Err() == nil {
 		log.Print("translation history: could not save completed translation")
 	}
 }
 
 func completedHistoryResult(result translate.Result) (string, history.ResultType) {
-	if result.Streaming || result.Err != "" || strings.TrimSpace(result.Text) == "" {
+	if result.Streaming || result.Err != "" {
+		return "", 0
+	}
+	if result.MDict != nil {
+		return mdictHistoryText(result.MDict.Hits), history.ResultDictionary
+	}
+	if strings.TrimSpace(result.Text) == "" {
 		return "", 0
 	}
 	if result.Dictionary != nil {
 		return result.Text, history.ResultDictionary
 	}
 	return result.Text, history.ResultTranslation
+}
+
+// Imported entries keep their full definitions in the bubble. History only needs
+// the shared headword and the display names of the matching books, in lookup order.
+func mdictHistoryText(hits []translate.MDictHit) string {
+	if len(hits) == 0 {
+		return ""
+	}
+	word := strings.TrimSpace(hits[0].Word)
+	if word == "" {
+		return ""
+	}
+	var titles []string
+	seen := make(map[string]bool, len(hits))
+	for _, hit := range hits {
+		title := strings.Join(strings.Fields(hit.Title), " ")
+		if title != "" && !seen[title] {
+			titles = append(titles, title)
+			seen[title] = true
+		}
+	}
+	summary := word + "\n" + history.LocalDictionaryLabel
+	if len(titles) > 0 {
+		summary += "：" + strings.Join(titles, "、")
+	}
+	return summary
 }
 
 func (a *application) toggleHistory() {
@@ -204,7 +241,7 @@ func (a *application) showHistory() {
 			return enabledHistoryProviders(cfg.Services), cfg.CopyFormats
 		},
 		DictionaryEligible: func(entry history.Entry) bool {
-			_, err := prepareHistoryRequest(entry, "dictionary", a.settings())
+			_, err := prepareHistoryRequest(entry, "dictionary", a.settings(), a.mdict)
 			return err == nil
 		},
 		Retry: func(entry history.Entry, provider string) (historyview.RetryResult, error) {
@@ -289,13 +326,16 @@ func enabledHistoryProviders(services config.ServiceSettings) []string {
 	})
 }
 
-func prepareHistoryRequest(entry history.Entry, provider string, cfg config.Settings) (translate.Request, error) {
+func prepareHistoryRequest(entry history.Entry, provider string, cfg config.Settings, library *mdict.Library) (translate.Request, error) {
 	request, err := prepareTranslationRequest(entry.Text, entry.SourceLang, entry.TargetLang, cfg)
 	if err != nil {
 		return translate.Request{}, errors.New(translate.UserMessage(err))
 	}
-	if provider == "dictionary" && !translate.AllowsEnglishLookup(request.Text, request.SourceLang) {
-		return translate.Request{}, errors.New("词典仅支持查询单个英文单词")
+	if provider == "dictionary" && !translate.AllowsEnglishLookup(request.Text, request.SourceLang) && !translate.AllowsMDictLookup(request, library) {
+		if library.HasBooks() {
+			return translate.Request{}, errors.New("本地词典支持查询 100 个字符以内的单行词条")
+		}
+		return translate.Request{}, errors.New("内置词典仅支持查询单个英文单词")
 	}
 	return request, nil
 }
@@ -310,7 +350,7 @@ func (a *application) retranslateHistory(ctx context.Context, selected history.E
 		return historyview.RetryResult{}, err
 	}
 	defer record.Done()
-	request, err := prepareHistoryRequest(entry, provider, cfg)
+	request, err := prepareHistoryRequest(entry, provider, cfg, a.mdict)
 	if err != nil {
 		return historyview.RetryResult{}, err
 	}
@@ -324,7 +364,7 @@ func (a *application) retranslateHistory(ctx context.Context, selected history.E
 	}
 	cfg.Services.Enabled = []string{provider}
 	var final translate.Result
-	translate.Run(ctx, cfg, credentials, request, func(result translate.Result) {
+	translate.Run(ctx, cfg, credentials, a.mdict, request, func(result translate.Result) {
 		if !result.Streaming {
 			final = result
 		}

@@ -1,13 +1,17 @@
 package translate
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"sotto/internal/config"
+	"sotto/internal/mdict"
 )
 
 func TestDictionaryWord(t *testing.T) {
@@ -25,7 +29,7 @@ func TestDictionaryWord(t *testing.T) {
 	} {
 		t.Run(tc.word, func(t *testing.T) {
 			var results []Result
-			Run(t.Context(), cfg, nil, Request{Text: tc.word, TargetLang: tc.target}, func(r Result) {
+			Run(t.Context(), cfg, nil, nil, Request{Text: tc.word, TargetLang: tc.target}, func(r Result) {
 				results = append(results, r)
 			})
 			if len(results) != 1 || results[0].Service != "dictionary" || results[0].DetectedLang != "" || results[0].Err != "" {
@@ -150,5 +154,43 @@ func TestOfflineDefinitionLabels(t *testing.T) {
 		if got := offlineDefinitions(line); len(got) != 1 || got[0] != want {
 			t.Errorf("%q: got %+v, want %+v", line, got, want)
 		}
+	}
+}
+
+func TestDictionaryWithMissingImportStillUsesBundledWords(t *testing.T) {
+	// A moved MDX must not disable offline English lookup. A miss should still report the broken path.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "paths.json")
+	manifest, err := json.Marshal([]mdict.Book{{Title: "Moved", Path: filepath.Join(dir, "missing.mdx")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := mdict.OpenLibrary(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lib.Close()
+	d := Dictionary{MDict: lib}
+	res, err := d.Translate(t.Context(), Request{Text: "water"}, nil, config.Settings{})
+	if err != nil || res.Dictionary == nil || res.Dictionary.Word != "water" {
+		t.Fatalf("fallback = %+v, %v", res, err)
+	}
+	_, err = d.Translate(t.Context(), Request{Text: "zzznodictionaryentry"}, nil, config.Settings{})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing file diagnostic = %v", err)
+	}
+}
+
+func TestMDictCopyKeepsSourceTitle(t *testing.T) {
+	hit := MDictHit{Word: "水", Title: "日汉", Definition: "みず"}
+	if got := hit.CopyText(); got != "水\n\n日汉\nみず" {
+		t.Fatal(got)
+	}
+	hit.Definition = ""
+	if got := hit.CopyText(); got != "水\n\n日汉" {
+		t.Fatal(got)
 	}
 }

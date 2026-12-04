@@ -15,6 +15,7 @@ import (
 
 	"sotto/internal/config"
 	"sotto/internal/keys"
+	"sotto/internal/mdict"
 	"sotto/internal/usermessage"
 )
 
@@ -23,6 +24,7 @@ type Request struct {
 	Text            string
 	SourceLang      string // app-internal code, "auto" to detect
 	TargetLang      string // app-internal code
+	PreviewMDict    bool   // include copyable definitions and the first original for a result bubble
 	TranslationOnly bool   // require translation without dictionary lookup
 }
 
@@ -30,6 +32,7 @@ type Request struct {
 // UserMessage when the service failed.
 type Result struct {
 	Dictionary   *DictionaryEntry `json:"dictionary,omitempty"`
+	MDict        *MDictResult     `json:"mdict,omitempty"`
 	Streaming    bool             `json:"streaming"` // true until the terminal result
 	Service      string           `json:"service"`
 	Text         string           `json:"text"`
@@ -67,9 +70,9 @@ type StreamingTranslator interface {
 	Stream(context.Context, Request, KeyStore, config.Settings, func(Result)) (Result, error)
 }
 
-// DefaultTranslators lists the built-in services in default card order.
-// Baidu's free tier allows one query a second, so it gets a limiter.
-func DefaultTranslators() []Translator {
+// The configured dictionary joins the same service list used by settings.
+// Baidu's free tier allows one query a second, so all runs share its limiter.
+func defaultTranslators(library *mdict.Library) []Translator {
 	return []Translator{
 		IndexTranslate{},
 		Google{},
@@ -83,7 +86,7 @@ func DefaultTranslators() []Translator {
 		Youdao{},
 		YoudaoWeb{},
 		Azure{},
-		Dictionary{},
+		Dictionary{MDict: library},
 		Magpie{},
 	}
 }
@@ -91,14 +94,14 @@ func DefaultTranslators() []Translator {
 // Run translates req with every enabled and available service, calling
 // emit for each result as it arrives. It blocks until all have reported,
 // so callers run it on a goroutine of its own.
-func Run(ctx context.Context, cfg config.Settings, k KeyStore, req Request, emit func(Result)) {
-	RunWith(ctx, DefaultTranslators(), cfg, k, req, emit)
+func Run(ctx context.Context, cfg config.Settings, k KeyStore, library *mdict.Library, req Request, emit func(Result)) {
+	RunWith(ctx, defaultTranslators(library), cfg, k, req, emit)
 }
 
 // Configured includes services the user can turn on with the current credentials.
 func Configured(cfg config.Settings, k KeyStore) []string {
 	out := []string{}
-	for _, t := range DefaultTranslators() {
+	for _, t := range defaultTranslators(nil) {
 		if t.Available(k, cfg) {
 			out = append(out, t.Name())
 		}
@@ -108,14 +111,14 @@ func Configured(cfg config.Settings, k KeyStore) []string {
 
 // EnabledProviders follows the configured card order, excluding the dictionary.
 func EnabledProviders(settings config.ServiceSettings) []Translator {
-	return slices.DeleteFunc(orderTranslators(DefaultTranslators(), settings.Order), func(service Translator) bool {
+	return slices.DeleteFunc(orderTranslators(defaultTranslators(nil), settings.Order), func(service Translator) bool {
 		return service.Name() == "dictionary" || !contains(settings.Enabled, service.Name())
 	})
 }
 
 // Test runs a fixed translation probe, including for disabled services.
 func Test(ctx context.Context, name string, cfg config.Settings, k KeyStore) error {
-	for _, t := range DefaultTranslators() {
+	for _, t := range defaultTranslators(nil) {
 		if t.Name() == name {
 			if err := credentialError(k, name); err != nil {
 				return err
@@ -144,7 +147,7 @@ func Test(ctx context.Context, name string, cfg config.Settings, k KeyStore) err
 // paragraph boundaries intact.
 const maxChunkRunes = 1800
 
-// RunWith is Run over a given set of services, for tests.
+// RunWith runs the configured members of the supplied service list.
 func RunWith(ctx context.Context, all []Translator, cfg config.Settings, k KeyStore, req Request, emit func(Result)) {
 	parts, inputErr := prepareParts(req.Text)
 	var wg sync.WaitGroup
@@ -305,11 +308,14 @@ func translateParts(ctx context.Context, t Translator, req Request, k KeyStore, 
 			}
 			return result, ErrResultLimit
 		}
-		if res.Text != "" {
+		if len(parts) == 1 {
+			result.Text = res.Text
+		} else if res.Text != "" {
 			if completed.Len() != 0 {
 				completed.WriteByte('\n')
 			}
 			completed.WriteString(res.Text)
+			result.Text = completed.String()
 		}
 		if result.DetectedLang == "" {
 			result.DetectedLang = res.DetectedLang
@@ -317,7 +323,9 @@ func translateParts(ctx context.Context, t Translator, req Request, k KeyStore, 
 		if res.Dictionary != nil {
 			result.Dictionary = res.Dictionary
 		}
-		result.Text = completed.String()
+		if res.MDict != nil {
+			result.MDict = res.MDict
+		}
 		if err != nil {
 			if len(parts) > 1 {
 				err = fmt.Errorf("第 %d/%d 段：%w", i+1, len(parts), err)
@@ -441,7 +449,7 @@ func credentialError(k KeyStore, service string) error {
 // credential. It never reads unrelated entries from the system keyring.
 func WithoutCredential(cfg config.Settings, name string) []string {
 	var enabled []string
-	for _, t := range orderTranslators(DefaultTranslators(), cfg.Services.Order) {
+	for _, t := range orderTranslators(defaultTranslators(nil), cfg.Services.Order) {
 		if contains(cfg.Services.Enabled, t.Name()) && t.Available(deletedCredential(name), cfg) {
 			enabled = append(enabled, t.Name())
 		}

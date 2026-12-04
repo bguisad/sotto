@@ -2,7 +2,7 @@
 
 | Layer | Windows | macOS |
 | --- | --- | --- |
-| Shared logic and native UI Tester | `CGO_ENABLED=0 GOFLAGS=-tags=mygo_nowebview go test ./...` | `CGO_ENABLED=0 go test ./...` |
+| Shared logic and native UI Tester | `CGO_ENABLED=0 go test ./...` | `CGO_ENABLED=0 go test ./...` |
 | Native engines / isolated system objects | Explicitly enable OCR and capture probes | Explicitly enable Vision, isolated pasteboard, and SCK probes |
 | Desktop windows, focus, permissions, and multiple displays | [Windows acceptance](windows.md) | [macOS acceptance](macos.md) |
 
@@ -15,6 +15,7 @@ Tester does not create native windows; symbol loading does not prove actual sele
 Repeat on Windows and macOS using the same settings and the [default idle deadlines](../docs/resource-lifecycle.md#idle-release). Sample the same process at startup, after feature use, shortly after the idle deadline, and again a few minutes later without new input. On Windows record private working set and commit size, and sample the PowerShell worker separately if it starts. On macOS record the Activity Monitor memory footprint.
 
 - Enable the offline dictionary and look up an English word. Look up an unlisted English word before the first deadline, wait just over five minutes from that miss, then look up the original word again and compare the pronunciation and definitions. The [dictionary regression test](../internal/translate/dictionary_test.go) checks expiry and index rebuild directly.
+- Import two MDX files matching the same headword. Scroll over a long entry with a mouse wheel or touchpad and continue past its copy button into the next card without moving the pointer. Check that a short entry fits its text and that an image loaded after layout expands the card. Follow an entry link, then go back and check the reading position. Switch to the second card, pin and hide the bubble, then restore it. Check the selected book reopens and that collapsing it releases its preview. Move one MDX and use **重新定位** in Settings to restore it in the same position.
 - Enable the selection button. Show it, hide it, and wait for its deadline. Select new text and click the button. Verify the pointer placement and the translated selection. Repeat with the button visible across the previous deadline.
 - Dismiss the unpinned translation bubble. Translate again before its deadline and verify that the bubble stays visible across the previous deadline. Dismiss it again, wait past the deadline, and verify that the next translation can create a new bubble.
 - Play an utterance longer than the speech idle interval. Let it finish, wait a little past the deadline, and play another. Check for uninterrupted playback and correct voice selection after restart.
@@ -27,7 +28,7 @@ Run the SQLite acceptance cases and the native UI Tester on the host. The tests 
 CGO_ENABLED=0 go test ./internal/history ./internal/ui/history ./internal/ui/settings ./internal/app -run '^TestHistory' -count=5
 ```
 
-Set `GOFLAGS=-tags=mygo_nowebview` on Windows. On macOS, use the SQLite library from a production bundle to verify its actual load and database operations separately from window behavior.
+On macOS, use the SQLite library from a production bundle to verify its actual load and database operations separately from window behavior.
 
 ```bash
 CGO_ENABLED=0 bun run build:mac -skip-dmg -skip-notarize
@@ -43,7 +44,7 @@ On Windows, verify the architecture-specific package includes `Sqlitecore.dll` b
 - Look up **water** with **有道查词与翻译**. In the same app session, speak the source with the system voice, play the British and American recordings in quick succession, then speak the source again. Verify each switch starts the selected playback and stops the previous one. On Windows, `SOTTO_TEST_SAPI=1` enables the corresponding native `TestSAPIIntegration` check with a silent MP3. Compare **复制词条** with the text copied from history, including both transcriptions and bilingual examples. Disconnect the network and use history to speak the headword with the system voice. Check the offline dictionary’s single speaker button as well.
 - Open history across multiple displays (including displays left/above primary and mixed scales) to confirm placement and saved-bounds preservation. Check the borderless search bar at the top: drag blank space around search to move, resize from edges, and close via the `×` button without changing the clipboard.
 - Verify outside click and app-switching dismiss history without copying, while clicking search, **换源翻译**, or the clear-history confirmation keeps it open. With a Chinese IME, confirm Up/Down/Enter during composition do not copy or close, while Escape after composition closes without copying. Double-click an original, copy the original (`复制原文`), copy per-provider results, copy English naming chips (`aB`/`AB`/`a_b`/`A_B`/`a-b`), and collapse/expand result titles; confirm the window stays open and shows toast/checkmark feedback.
-- Verify **换源翻译** lists enabled untranslated services in order, omits **词典** for non-English/multi-word entries (and hides the menu when only ineligible **词典** remains), and hides once all eligible services have results. Verify **重译** updates only that service, disabled services remain copyable, switching entries keeps retry feedback scoped, offline retry stays layout-stable without button/icon flicker, and closing mid-request still saves when recording is on.
+- Verify **换源翻译** lists enabled untranslated services in order, offers **词典** for single English words with the bundled dictionary, and also for single-line entries up to 100 characters with an imported dictionary (including phrases and non-English headwords), and hides once all eligible services have results. Verify **重译** updates only that service, disabled services remain copyable, switching entries keeps retry feedback scoped, offline retry stays layout-stable without button/icon flicker, and closing mid-request still saves when recording is on.
 - Dismiss a normal input bubble immediately after a completed translation appears. Reopen history and verify the completed result is saved; closing before completion must not record partial text.
 - Restart the packaged app to verify persistence, provider order, pagination counts, turning off recording without losing existing rows, retention-shortening confirmation, single/full deletion, and quitting from tray/menu bar while open. On macOS, confirm no Dock icon or Space jump; on Windows, confirm foreground focus returns to the editor.
 
@@ -81,10 +82,10 @@ On an interactive Windows desktop, the native first-frame regression test opens 
 ```powershell
 $env:SOTTO_DESKTOP = "1"
 $env:CGO_ENABLED = "0"
-go test -tags mygo_nowebview ./internal/ui/overlay -run '^TestOverlayAppearsNearWorkAreaBottom$' -v
+go test ./internal/ui/overlay -run '^TestOverlayAppearsNearWorkAreaBottom$' -v
 Remove-Item Env:SOTTO_DESKTOP
 ```
 
-Regular Windows CI runs noninteractive tests, ONNX runtime/model preflight, repeated WinRT worker requests, e2e vet, and DPI initialization checks on x64. It builds both Windows architectures without installers, checks the OCR assets, and scans the executables for the WebView2 loader marker. Regular macOS CI runs noninteractive tests, native image conversion, Vision recognition, and isolated pasteboard tests. It builds and verifies an ad-hoc signed app and DMG and checks that Windows OCR assets are excluded. Full desktop acceptance requires an interactive session, the appropriate permissions, and hardware.
+Regular Windows CI runs noninteractive tests, ONNX runtime/model preflight, repeated WinRT worker requests, e2e vet, and DPI initialization checks on x64. It builds both Windows architectures without installers and checks that each package contains the executable and OCR assets. Regular macOS CI runs noninteractive tests, native image conversion, Vision recognition, and isolated pasteboard tests. It builds and verifies an ad-hoc signed app and DMG and checks that Windows OCR assets are excluded. Full desktop acceptance requires an interactive session, the appropriate permissions, and hardware.
 
 For POSIX shell examples on Windows, set each variable separately in PowerShell with `$env:NAME = "value"` before running the command.

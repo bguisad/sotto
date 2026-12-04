@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"sotto/internal/config"
+	"sotto/internal/mdict"
 	"sotto/internal/usermessage"
 )
 
@@ -115,8 +116,8 @@ func (r Request) allowsEnglishLookup() bool {
 	return true
 }
 
-// Dictionary looks up single English words in the bundled ECDICT data.
-type Dictionary struct{}
+// Dictionary searches imported books, then the bundled English dictionary.
+type Dictionary struct{ MDict *mdict.Library }
 
 func (Dictionary) Name() string { return "dictionary" }
 
@@ -124,8 +125,9 @@ func (Dictionary) Name() string { return "dictionary" }
 func (Dictionary) Available(KeyStore, config.Settings) bool { return true }
 
 func (d Dictionary) Translate(ctx context.Context, req Request, _ KeyStore, _ config.Settings) (Result, error) {
-	if !req.allowsEnglishLookup() {
-		return Result{}, ErrSkip
+	result, importedErr := d.lookupMDict(ctx, req)
+	if importedErr == nil || importedErr == ErrResultLimit || !req.allowsEnglishLookup() {
+		return result, importedErr
 	}
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
@@ -139,7 +141,7 @@ func (d Dictionary) Translate(ctx context.Context, req Request, _ KeyStore, _ co
 		return Result{}, err
 	}
 	if !ok {
-		return Result{}, ErrSkip
+		return Result{}, importedErr
 	}
 	// An English spelling match cannot identify the source language.
 	entry := DictionaryEntry{

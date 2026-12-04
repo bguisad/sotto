@@ -12,6 +12,7 @@ import (
 	"sotto/internal/config"
 	"sotto/internal/keys"
 	"sotto/internal/languages"
+	"sotto/internal/mdict"
 	"sotto/internal/naming"
 	"sotto/internal/platform"
 	"sotto/internal/translate"
@@ -658,11 +659,12 @@ func (v *View) renderServiceCard(c *ui.Context, p settingsPalette, svc string, e
 	if svc == "magpie" {
 		isConfigured, magpieHint = v.magpieReadinessLocked()
 	}
-	editable := !keyless || svc == "openai" || v.settings.Services.Model(svc) != nil
+	editable := !keyless || svc == "openai" || v.settings.Services.Model(svc) != nil || svc == "dictionary" && v.actions.ImportMDict != nil
 	stored := v.credentials.Stored
 	isExpanded := v.expanded[svc]
 	_, dirty := v.serviceDrafts[svc]
 	busy := v.serviceSaving[svc]
+	missingBook := svc == "dictionary" && slices.ContainsFunc(v.mdictBooks, func(book mdict.Book) bool { return book.Unavailable })
 	handles := v.serviceHandles[svc]
 	if handles == nil {
 		handles = &serviceRowHandles{}
@@ -682,8 +684,10 @@ func (v *View) renderServiceCard(c *ui.Context, p settingsPalette, svc string, e
 		stateHint, hintColor = "凭证状态待确认", p.warning
 	case svc == "magpie":
 		stateHint = magpieHint
+	case missingBook:
+		stateHint, hintColor = "词典文件需要重新定位", p.warning
 	case svc == "dictionary":
-		stateHint = "完整气泡可离线查音标和中文释义"
+		stateHint = "完整气泡可离线查词"
 	case svc == "youdaoweb":
 		stateHint = "完整气泡可查英文单词释义"
 	case keyless:
@@ -760,6 +764,9 @@ func (v *View) renderServiceCard(c *ui.Context, p settingsPalette, svc string, e
 			v.mu.Unlock()
 			if loadUsage {
 				v.loadDeeplUsageAsync()
+			}
+			if nextExpanded && svc == "dictionary" {
+				v.RefreshMDictBooks()
 			}
 			if nextExpanded && svc == "magpie" {
 				v.RefreshMagpieAsync()
@@ -873,6 +880,10 @@ func (v *View) renderServiceCard(c *ui.Context, p settingsPalette, svc string, e
 }
 
 func (v *View) renderServiceDrawer(c *ui.Context, p settingsPalette, svc string, fields []serviceCredentialField, enabled, isConfigured bool) {
+	if svc == "dictionary" {
+		v.renderMDict(c, p)
+		return
+	}
 	v.mu.Lock()
 	busy := v.serviceSaving[svc]
 	status := v.testStatuses[svc]

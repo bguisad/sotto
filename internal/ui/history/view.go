@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"sotto/internal/history"
+	"sotto/internal/langdetect"
 	"sotto/internal/naming"
 	"sotto/internal/ui/shared"
 )
@@ -654,12 +655,21 @@ func (v *View) renderNamingChips(c *ui.Context, p palette, entry history.Entry, 
 }
 
 func (v *View) renderResultSpeakButton(c *ui.Context, p palette, entry history.Entry, transLabel, wordLabel string, resultType history.ResultType, text string) {
-	label, lang := transLabel, entry.TargetLang
+	label, tip, lang := transLabel, "朗读译文", entry.TargetLang
 	if resultType == history.ResultDictionary {
-		label, lang = wordLabel, "en"
 		text, _, _ = strings.Cut(text, "\n")
+		label, tip, lang = wordLabel, "朗读词头", entry.SourceLang
+		if lang == "" || lang == "auto" {
+			lang = langdetect.Detect(text)
+			switch lang {
+			case "latin":
+				lang = "en"
+			case "unknown":
+				lang = "auto"
+			}
+		}
 	}
-	v.renderSpeakButton(c, p, entry.ID, label, "朗读译文", text, lang)
+	v.renderSpeakButton(c, p, entry.ID, label, tip, text, lang)
 }
 
 func (v *View) renderSpeakButton(c *ui.Context, p palette, id int64, label, tip, text, lang string) {
@@ -748,17 +758,19 @@ func resultSpans(resultType history.ResultType, text, query string, p palette) [
 	if resultType != history.ResultDictionary {
 		return searchSpans(text, query, p.mark, ui.Span{})
 	}
-	// History stores the complete plain-text dictionary entry. Style its
-	// headword and optional pronunciation without changing copy or selection.
 	word, definition, multiline := strings.Cut(text, "\n")
 	if !multiline {
 		return searchSpans(word, query, p.mark, ui.Span{Weight: 600})
 	}
 	spans := searchSpans(word+"\n", query, p.mark, ui.Span{Weight: 600})
-	ipa, rest, separate := strings.Cut(definition, "\n")
-	unlabeled := strings.TrimPrefix(strings.TrimPrefix(ipa, "英 "), "美 ")
+	meta, rest, separate := strings.Cut(definition, "\n")
+	muted := ui.Span{Color: p.muted, Size: 13}
+	if !separate && (meta == history.LocalDictionaryLabel || strings.HasPrefix(meta, history.LocalDictionaryLabel+"：")) {
+		return append(spans, searchSpans(meta, query, p.mark, muted)...)
+	}
+	unlabeled := strings.TrimPrefix(strings.TrimPrefix(meta, "英 "), "美 ")
 	if separate && strings.HasPrefix(unlabeled, "/") && strings.HasSuffix(unlabeled, "/") {
-		spans = append(spans, searchSpans(ipa+"\n", query, p.mark, ui.Span{Color: p.muted, Size: 13})...)
+		spans = append(spans, searchSpans(meta+"\n", query, p.mark, muted)...)
 		definition = rest
 	}
 	return append(spans, searchSpans(definition, query, p.mark, ui.Span{})...)

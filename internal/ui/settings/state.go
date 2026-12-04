@@ -14,6 +14,7 @@ import (
 	"sotto/internal/config"
 	"sotto/internal/hotkey"
 	"sotto/internal/keys"
+	"sotto/internal/mdict"
 	"sotto/internal/translate"
 	"sotto/internal/ui/shared"
 	"sotto/internal/usermessage"
@@ -48,6 +49,9 @@ type Actions struct {
 	SaveHotkey             func(action, accel string) error
 	HotkeyErrors           func() map[string]string
 	Invalidate             func()
+	MDictBooks             func() []mdict.Book
+	ImportMDict            func(context.Context, string) error
+	RemoveMDict            func(string) error
 }
 
 // ServiceChanges contains only edited fields. Nil options are unchanged,
@@ -112,6 +116,9 @@ type View struct {
 	savingOpenAtLogin bool
 	historyBusy       bool
 	historyPrompt     *historyConfirmation
+	mdictBooks        []mdict.Book
+	mdictCancel       context.CancelFunc
+	mdictError        string
 
 	credentialsLoaded bool
 	credentials       CredentialStatus
@@ -164,6 +171,7 @@ func NewView(initialTab Tab, cfg config.Settings, actions Actions) *View {
 	}
 	go v.runTaskLoop()
 	if initialTab == TabServices {
+		v.RefreshMDictBooks()
 		v.RefreshCredentialsAsync()
 		v.RefreshMagpieAsync()
 	}
@@ -188,6 +196,9 @@ func (v *View) Dispose() {
 	clear(v.serviceDrafts)
 	v.resetUsageLocked()
 	v.cancelMagpieLocked()
+	if v.mdictCancel != nil {
+		v.mdictCancel()
+	}
 	for _, cancel := range v.probeCancels {
 		cancel()
 	}
@@ -223,6 +234,7 @@ func (v *View) SetActiveTab(tab Tab) {
 			v.RefreshCredentialsAsync()
 		}
 		if tab == TabServices {
+			v.RefreshMDictBooks()
 			v.RefreshMagpieAsync()
 		}
 		v.invalidate()

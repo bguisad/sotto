@@ -20,6 +20,7 @@ import (
 	"sotto/internal/hotkey"
 	"sotto/internal/keys"
 	"sotto/internal/langdetect"
+	"sotto/internal/mdict"
 	"sotto/internal/naming"
 	"sotto/internal/platform"
 	"sotto/internal/selection"
@@ -59,6 +60,7 @@ type application struct {
 
 	bubbles         *bubble.Manager
 	speaker         *speech.Speaker
+	mdict           *mdict.Library
 	overlays        overlay.Manager
 	minimalJobs     map[int64]*minimalJob // main thread only
 	snip            *snip.Manager
@@ -96,6 +98,20 @@ func (a *application) ready() {
 	if pathErr != nil {
 		log.Printf("user data path: %v", pathErr)
 		dir = "."
+	} else {
+		library, err := mdict.OpenLibrary(filepath.Join(dir, "mdict-paths.json"))
+		if err == nil {
+			err = mygo.Protocol.Handle(mdict.Scheme, library)
+		}
+		if err != nil {
+			log.Printf("initialize MDict: %v", err)
+		} else {
+			a.mdict = library
+			mygo.App.OnQuit(func() {
+				mygo.Protocol.Unhandle(mdict.Scheme)
+				library.Close()
+			})
+		}
 	}
 	a.cfgPath = filepath.Join(dir, "settings.json")
 	cfg, err := config.Load(a.cfgPath)
@@ -673,7 +689,10 @@ func (a *application) showSettingsWindow(source *mygo.Window, tab settings.Tab) 
 	a.settingsWin = w
 	a.mu.Unlock()
 	platform.ConfigureSettingsWindowZOrder(w)
-	w.OnFocus(sv.RefreshOpenAtLogin)
+	w.OnFocus(func() {
+		sv.RefreshOpenAtLogin()
+		sv.RefreshMDictBooks()
+	})
 	w.OnBlur(sv.CancelHotkeyRecording)
 	w.OnClosed(func() {
 		sv.DetachWindow()
@@ -804,6 +823,11 @@ func (a *application) settingsController() *settings.View {
 			}
 		},
 	}
+	if a.mdict != nil {
+		actions.MDictBooks = a.mdict.BooksWithStatus
+		actions.ImportMDict = a.importMDict
+		actions.RemoveMDict = a.mdict.Remove
+	}
 	a.settingsView = settings.NewView(settings.TabGeneral, a.cfg, actions)
 	return a.settingsView
 }
@@ -821,6 +845,7 @@ func (a *application) runTranslation(win *mygo.Window, req bubble.RunReq) {
 		// Resolve the actual request before publishing metadata or starting I/O.
 		req.SourceLang, req.TargetLang = request.SourceLang, request.TargetLang
 	}
+	request.PreviewMDict = true
 	ctx, accepted := a.bubbles.StartRun(win, req)
 	if !accepted {
 		return
@@ -869,7 +894,7 @@ func (a *application) runTranslation(win *mygo.Window, req bubble.RunReq) {
 	emit := a.bubbleResultHandler(ctx, record, &writes, req.ReqID, func(msg bubble.TranslationUpdateMsg) bool {
 		return a.bubbles.PushResult(win, msg)
 	})
-	translate.Run(ctx, cfg, credentials, request, emit)
+	translate.Run(ctx, cfg, credentials, a.mdict, request, emit)
 }
 
 func (a *application) bubbleResultHandler(ctx context.Context, record *history.Request, writes *sync.WaitGroup, reqID string, push func(bubble.TranslationUpdateMsg) bool) func(translate.Result) {
@@ -879,11 +904,16 @@ func (a *application) bubbleResultHandler(ctx context.Context, record *history.R
 		}
 		accepted := push(bubble.TranslationUpdateMsg{
 			ReqID: reqID, Service: res.Service, Text: res.Text, DetectedLang: res.DetectedLang,
-			Err: res.Err, Streaming: res.Streaming, Dictionary: res.Dictionary,
+			Err: res.Err, Streaming: res.Streaming, Dictionary: res.Dictionary, MDict: res.MDict,
 		})
-		if accepted && record != nil && !res.Streaming && res.Err == "" {
+		if accepted && record != nil {
+			text, kind := completedHistoryResult(res)
+			if text == "" {
+				return
+			}
+			service := res.Service
 			// Once accepted, dismissing the bubble no longer owns the history write.
-			writes.Go(func() { a.recordTranslation(context.WithoutCancel(ctx), record, res) })
+			writes.Go(func() { a.writeHistoryResult(context.WithoutCancel(ctx), record, service, text, kind) })
 		}
 	}
 }
