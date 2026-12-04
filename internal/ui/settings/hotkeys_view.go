@@ -1,6 +1,7 @@
 package settings
 
 import (
+	"maps"
 	"runtime"
 
 	"github.com/egoist/mygo/ui"
@@ -11,11 +12,9 @@ import (
 func (v *View) renderHotkeys(c *ui.Context, p settingsPalette) {
 	v.mu.Lock()
 	cfg := v.settings.Hotkeys
+	selectionButton := v.settings.SelectionButton
 	listening, pending, editor := v.hotkeyListening, v.hotkeyPending, v.hotkeyEditor
-	conflicts := make(map[string]string, len(v.hotkeyConflicts))
-	for id, message := range v.hotkeyConflicts {
-		conflicts[id] = message
-	}
+	conflicts := maps.Clone(v.hotkeyConflicts)
 	draft := v.hotkeyDraft
 	v.mu.Unlock()
 	if v.actions.HotkeyErrors != nil {
@@ -32,19 +31,26 @@ func (v *View) renderHotkeys(c *ui.Context, p settingsPalette) {
 		for i, item := range settingsHotkeys {
 			current := hotkeyValue(cfg, item.id)
 			recording := listening == item.id
-			ui.Column(c.Key(item.id)).FillWidth().Padding(14, 16).Gap(8).Children(func() {
+			saving := pending == item.id
+			// Lock other rows as a group without dimming their controls.
+			ui.Column(c.Key(item.id)).Disabled(pending != "" && !saving).DimDisabled(false).
+				FillWidth().Padding(14, 16).Gap(8).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 					ui.Text(c, item.label).Grow(1).FontSize(13).FontWeight(500).TextColor(p.fg)
 					text := displayHotkey(current)
 					if recording {
 						text = "按下组合键…"
-					} else if pending == item.id {
+					} else if saving {
 						text = "正在保存…"
+					}
+					tip := "点击后按下新组合键"
+					if !recording && !saving {
+						tip = text + "。" + tip
 					}
 					btn := ui.ButtonBase(c.Key("recorder")).Bind(v.hotkeyRecorders[item.id]).
 						HandleInput(func(ev ui.InputEvent) bool { return v.captureHotkey(item.id, ev) }).
-						Label(item.label+"快捷键").Tooltip("点击后按下新组合键").Disabled(pending != "").
-						Cursor(ui.CursorPointer).MinWidth(132).Padding(7, 12).Radius(8).Center()
+						Label(item.label+"快捷键").Tooltip(tip).Disabled(saving).
+						Cursor(ui.CursorPointer).MinWidth(132).MaxWidth(164).Padding(7, 12).Radius(8).Center()
 					if recording {
 						btn.Background(p.accentSoft).Border(1, p.accent)
 					} else if btn.Hovered() {
@@ -62,10 +68,10 @@ func (v *View) renderHotkeys(c *ui.Context, p settingsPalette) {
 						c.AnimationFrame()
 					}
 					btn.Children(func() { ui.Text(c, text).FontSize(12).TextColor(p.fg).SingleLine() })
-					v.renderSecondaryButtonDisabled(c, p, "手动设置", item.label+"手动设置", pending != "", func() {
+					v.renderSecondaryButtonDisabled(c.Key("manual"), p, "手动设置", item.label+"手动设置", saving, func() {
 						parsed, err := hotkey.Parse(current, runtime.GOOS)
 						if err != nil {
-							parsed, _ = hotkey.Parse("Alt+A", runtime.GOOS)
+							parsed = hotkey.Shortcut{}
 						}
 						v.mu.Lock()
 						v.hotkeyListening = ""
@@ -74,15 +80,23 @@ func (v *View) renderHotkeys(c *ui.Context, p settingsPalette) {
 						v.hotkeyConflicts[item.id] = ""
 						v.mu.Unlock()
 					})
+					v.renderSecondaryButtonDisabled(c.Key("clear"), p, "清除", "清除"+item.label+"快捷键", current == "" || saving, func() {
+						v.mu.Lock()
+						v.submitHotkeyLocked(item.id, "")
+						v.mu.Unlock()
+					})
 				})
 				if message := conflicts[item.id]; message != "" {
 					ui.Text(c, message).FillWidth().FontSize(12).LineHeight(1.6).TextColor(p.error)
+				}
+				if item.id == "selection" && current == "" && !selectionButton {
+					ui.Text(c, "可在「通用」中开启「划词后显示翻译按钮」").FillWidth().FontSize(12).LineHeight(1.6).TextColor(p.muted)
 				}
 				if recording {
 					ui.Text(c, "按住修饰键，再按主键；没有反应时可改用手动设置").FontSize(12).TextColor(p.muted)
 				}
 				if editor == item.id {
-					v.renderHotkeyPicker(c, p, item, draft, pending != "")
+					v.renderHotkeyPicker(c, p, item, draft, saving)
 				}
 			})
 			if i < len(settingsHotkeys)-1 {
@@ -128,7 +142,13 @@ func (v *View) renderHotkeyPicker(c *ui.Context, p settingsPalette, item hotkeyI
 			trigger.OnChange(func() { v.mu.Lock(); v.hotkeyDraft.Key = selected; v.mu.Unlock() })
 			trigger.Children(func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, selected).Grow(1).FontSize(12).TextColor(p.fg)
+					label := selected
+					color := p.fg
+					if label == "" {
+						label = "选择主键"
+						color = p.muted
+					}
+					ui.Text(c, label).Grow(1).FontSize(12).TextColor(color)
 					ui.Icon(c, shared.ChevronDown).Size(12, 12).TextColor(p.muted)
 				})
 			})
@@ -146,7 +166,7 @@ func (v *View) renderHotkeyPicker(c *ui.Context, p settingsPalette, item hotkeyI
 			})
 			ui.Box(c).Grow(1)
 			v.renderSecondaryButtonDisabled(c, p, "取消", item.label+"取消手动设置", busy, func() { v.mu.Lock(); v.hotkeyEditor = ""; v.hotkeyConflicts[item.id] = ""; v.mu.Unlock() })
-			v.renderSecondaryButtonDisabled(c, p, "保存", item.label+"保存快捷键", busy, func() { v.mu.Lock(); v.submitHotkeyLocked(item.id, v.hotkeyDraft.String()); v.mu.Unlock() })
+			v.renderSecondaryButtonDisabled(c, p, "保存", item.label+"保存快捷键", busy || draft.Mods == 0 || draft.Key == "", func() { v.mu.Lock(); v.submitHotkeyLocked(item.id, v.hotkeyDraft.String()); v.mu.Unlock() })
 		})
 	})
 }
