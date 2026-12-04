@@ -4,7 +4,6 @@ package selection
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"sync"
 
@@ -14,11 +13,9 @@ import (
 )
 
 var (
-	axPerformAction         func(uintptr, objc.ID) int32
-	cfArrayMenuTypeID       func() uint64
-	cfBooleanMenuTypeID     func() uint64
-	cfNumberMenuTypeID      func() uint64
-	errMacPasteMenuDisabled = errors.New("standard paste menu is disabled")
+	axPerformAction    func(uintptr, objc.ID) int32
+	cfArrayMenuTypeID  func() uint64
+	cfNumberMenuTypeID func() uint64
 )
 
 const axActionUnsupported = -25206
@@ -26,7 +23,6 @@ const axActionUnsupported = -25206
 var loadMacPasteMenu = sync.OnceValue(func() error {
 	if err := macnative.Bind("CoreFoundation",
 		macnative.Symbol{Target: &cfArrayMenuTypeID, Name: "CFArrayGetTypeID"},
-		macnative.Symbol{Target: &cfBooleanMenuTypeID, Name: "CFBooleanGetTypeID"},
 		macnative.Symbol{Target: &cfNumberMenuTypeID, Name: "CFNumberGetTypeID"}); err != nil {
 		return err
 	}
@@ -122,16 +118,4 @@ func isMacPasteMenuItem(node uintptr) bool {
 	defer cfRelease(modifiers)
 	return code == 0 && cfTypeID(modifiers) == cfNumberMenuTypeID() &&
 		objc.Send[uint64](objc.ID(modifiers), macnative.Sel("unsignedLongLongValue")) == 0
-}
-
-func macPasteMenuEnabled(menu uintptr) (bool, error) {
-	var value uintptr
-	code := axAttribute(menu, macnative.String("AXEnabled"), &value)
-	if value != 0 {
-		defer cfRelease(value)
-		if code == 0 && cfTypeID(value) == cfBooleanMenuTypeID() {
-			return objc.Send[bool](objc.ID(value), macnative.Sel("boolValue")), nil
-		}
-	}
-	return false, errors.New("could not read paste menu availability")
 }

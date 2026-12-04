@@ -18,19 +18,14 @@ func (v *bubbleView) revokeEditedSelection(text string) {
 	if v.replacementSource == "" || text == v.replacementSource {
 		return
 	}
-	v.clearReplacement()
+	v.replacementSource = ""
 	if v.actions.discardReplacement != nil {
 		v.actions.discardReplacement(v.sessionID, v.showID)
 	}
 }
 
-func (v *bubbleView) clearReplacement() {
-	v.replacementSource = ""
-	v.replacementReady = false
-}
-
 func (v *bubbleView) canReplaceOriginal() bool {
-	return v.replacementReady && v.replacementSource != "" && v.composerText == v.replacementSource &&
+	return v.replacementSource != "" && v.composerText == v.replacementSource &&
 		v.actions.replaceText != nil
 }
 
@@ -52,65 +47,15 @@ func (v *bubbleView) replaceOriginal(text string) {
 	if !v.canReplaceOriginal() {
 		return
 	}
-	v.clearReplacement()
+	v.replacementSource = ""
 	v.actions.replaceText(v.sessionID, v.showID, text)
 }
 
-// discardReplacement runs under the manager lock. The worker owns the native
-// target once it has started, so cancellation never waits for another app.
+// The bubble owns the target until a click claims it or the session ends.
 func (b *bubble) discardReplacement() {
-	b.replacementCandidate.Close()
-	b.replacementCandidate = nil
-	if b.cancelReplacementCheck != nil {
-		b.cancelReplacementCheck()
-		b.cancelReplacementCheck = nil
-	}
 	b.replacement.Close()
 	b.replacement = nil
 	b.replacementContext = nil
-}
-
-// A completed card is published before probing the editor. The worker takes
-// ownership of the candidate so a close or a new entry only needs to cancel.
-func (m *Manager) checkReplacement(b *bubble, session string, showID int64, msg TranslationUpdateMsg) {
-	m.mu.Lock()
-	if b.sessionID != session || b.showID != showID || b.closeClaimed || b.pinned ||
-		b.serviceRequests[msg.Service] != msg.ReqID || b.replacementCandidate == nil {
-		m.mu.Unlock()
-		return
-	}
-	candidate := b.replacementCandidate
-	b.replacementCandidate = nil
-	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
-	b.cancelReplacementCheck = cancel
-	m.mu.Unlock()
-
-	win := b.win
-	handle := win.NativeHandle()
-	go func() {
-		target, err := candidate.Resolve(ctx, handle)
-		cancel()
-		defer func() { target.Close() }()
-		// Use synchronous dispatch so a rejected callback on shutdown still
-		// leaves the target owned by this worker.
-		mygo.RunOnMain(func() {
-			m.mu.Lock()
-			view := b.view
-			current := m.byID[b.id] == b && b.sessionID == session && b.showID == showID &&
-				!b.closeClaimed && !b.pinned && b.cancelReplacementCheck != nil
-			if current {
-				b.cancelReplacementCheck = nil
-				if err == nil && view.replacementSource != "" && view.composerText == view.replacementSource {
-					b.replacement, target = target, nil
-					view.replacementReady = true
-				}
-			}
-			m.mu.Unlock()
-			if current && err == nil {
-				win.Invalidate()
-			}
-		})
-	}()
 }
 
 // Commit the dismissal and transfer the target before the presentation's
@@ -166,7 +111,14 @@ func (m *Manager) replaceSelection(b *bubble, session string, showID int64, text
 }
 
 func replacementErrorMessage(err error) string {
-	if errors.Is(err, selection.ErrSourceChanged) && !errors.Is(err, selection.ErrReplacementUnconfirmed) {
+	switch {
+	case errors.Is(err, selection.ErrReplacementUnconfirmed):
+		return "未能确认替换结果，请检查原应用"
+	case errors.Is(err, selection.ErrPasteUnavailable):
+		return "当前位置无法粘贴译文"
+	case errors.Is(err, selection.ErrClipboardVerification):
+		return "无法核实剪贴板来源或内容，已取消替换"
+	case errors.Is(err, selection.ErrSourceChanged):
 		return "原选区已变化，请重新划词"
 	}
 	return "未能确认替换结果，请检查原应用"

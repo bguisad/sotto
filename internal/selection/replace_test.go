@@ -84,6 +84,19 @@ func TestDispatchedPasteKeepsClipboardUntilReadbackOrTimeout(t *testing.T) {
 	})
 }
 
+func TestDispatchedPasteWithoutReadbackKeepsTemporaryClipboard(t *testing.T) {
+	// An editor without AX text can still consume a queued paste after the
+	// translation entry is canceled. Missing readback alone is expected.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		start := time.Now()
+		if err := awaitPastedText(ctx, nil, nil); err != nil || time.Since(start) != 600*time.Millisecond {
+			t.Fatalf("paste completed after %s with %v", time.Since(start), err)
+		}
+	})
+}
+
 func TestWindowsReplacementChecksSelectionLocationAndEditor(t *testing.T) {
 	// Repeated text can exist in another location or another editor control.
 	original := Selection{Text: "first\r\nline", Rect: Rect{X: 42, Y: 18, W: 64, H: 14}, HasRect: true, uiaLocation: uiaLocation{editor: "editor", offset: 12}}
@@ -153,26 +166,69 @@ func TestWindowsPasteKeepsOwnedSequenceForRollback(t *testing.T) {
 	}
 }
 
-func TestWindowsAlternateProviderOnlyOffersReplacement(t *testing.T) {
-	// One editor can expose its selection in both an Edit and a Document.
-	edit := Selection{Text: "word", HasRect: true, Rect: Rect{10, 20, 50, 15}, uiaLocation: uiaLocation{editor: "edit"}}
-	doc := edit
-	doc.uiaLocation = uiaLocation{editor: "document", offset: 182}
-	if !windowsReplacementPreview(edit, doc) || matchesWindowsRange(edit, doc, edit.Text) {
-		t.Fatal("an alternate provider should offer the button but cannot authorize paste")
-	}
-	for _, change := range []func(*Selection){
-		func(s *Selection) { s.Text = "other" },
-		func(s *Selection) { s.Rect.Y++ },
-		func(s *Selection) { s.HasRect = false },
-		func(s *Selection) { s.uiaLocation.editor = "edit" },
-		func(s *Selection) { s.uiaLocation.editor = "" },
+func TestWindowsReplacementWithOwnerlessCopy(t *testing.T) {
+	// Sublime can publish the selected text without a clipboard owner HWND.
+	// Only the exact verified publication may be saved for a later restore.
+	saved := &clipboardSnapshot{}
+	for _, tc := range []struct {
+		name         string
+		text         string
+		owned        bool
+		copySequence uint32
+		saveSequence uint32
+		saveErr      error
+		wantSnapshot bool
+		wantErr      error
+	}{
+		{name: "matching ownerless copy", text: "hello\r\nworld", copySequence: 8, saveSequence: 8, wantSnapshot: true},
+		{name: "editor owns copy", text: "hello\nworld", owned: true, copySequence: 8},
+		{name: "different text", text: "different", copySequence: 8, wantErr: ErrSourceChanged},
+		{name: "unreadable text", copySequence: 8, wantErr: ErrClipboardVerification},
+		{name: "sequence unavailable", text: "hello\nworld", wantErr: ErrClipboardVerification},
+		{name: "newer publication", text: "hello\nworld", copySequence: 8, saveSequence: 9, wantSnapshot: true, wantErr: ErrClipboardVerification},
+		{name: "unreadable formats", text: "hello\nworld", copySequence: 8, saveSequence: 8, saveErr: errors.New("unsupported format"), wantSnapshot: true, wantErr: ErrClipboardVerification},
 	} {
-		other := doc
-		change(&other)
-		if windowsReplacementPreview(edit, other) {
-			t.Fatalf("unverified selection offered replacement: %+v", other)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			got, err := windowsCopyBackup("hello\nworld", tc.text, tc.owned, tc.copySequence, func() (*clipboardSnapshot, uint32, error) {
+				called = true
+				return saved, tc.saveSequence, tc.saveErr
+			})
+			if called != tc.wantSnapshot || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("snapshot called=%t, err=%v", called, err)
+			}
+			if tc.wantSnapshot && tc.wantErr == nil {
+				if got != saved {
+					t.Fatal("ownerless paste lost the verified clipboard contents")
+				}
+			} else if got != nil {
+				t.Fatal("unexpected backup")
+			}
+		})
+	}
+}
+
+func TestWindowsPasteCanConfirmWithoutUIARange(t *testing.T) {
+	// A custom editor can accept paste even without a readable UIA range.
+	original := Selection{Text: "original\r\ntext", uiaLocation: uiaLocation{editor: "edit", offset: 12}}
+	for _, tc := range []struct {
+		name      string
+		current   Selection
+		needsCopy bool
+		wantErr   error
+	}{
+		{name: "no UIA evidence", needsCopy: true},
+		{name: "matching text only", current: Selection{Text: "original\ntext"}},
+		{name: "changed text", current: Selection{Text: "edited"}, wantErr: ErrSourceChanged},
+		{name: "alternate provider", current: Selection{Text: original.Text, uiaLocation: uiaLocation{editor: "document", offset: 12}}, wantErr: ErrSourceChanged},
+		{name: "read-only", current: Selection{uiaReplacementBlocked: true}, wantErr: ErrSourceChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			needsCopy, err := confirmWindowsPasteSelection(original, tc.current)
+			if needsCopy != tc.needsCopy || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("needs copy = %t, error = %v, want %t, %v", needsCopy, err, tc.needsCopy, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -187,8 +243,15 @@ func TestWindowsClipboardReplacementRequiresOriginalRangeAndText(t *testing.T) {
 		t.Fatal("clipboard text did not have to match the range's document text")
 	}
 
+	// The first simulated copy can race a change after UIA captured its range.
+	mismatched := original
+	mismatched.uiaLocation.text = windowsRangeTextDigest("different")
+	if _, err := confirmWindowsPasteSelection(mismatched, original); !errors.Is(err, ErrSourceChanged) {
+		t.Fatal("current text hid a disagreement between the original range and original copy")
+	}
+
 	current := Selection{uiaLocation: original.uiaLocation}
-	if !matchesWindowsSelection(original, current) {
+	if needsCopy, err := confirmWindowsPasteSelection(original, current); needsCopy || err != nil {
 		t.Fatal("the same range lost eligibility when GetText returned empty")
 	}
 	for _, change := range []func(*Selection){
@@ -201,7 +264,7 @@ func TestWindowsClipboardReplacementRequiresOriginalRangeAndText(t *testing.T) {
 	} {
 		different := current
 		change(&different)
-		if matchesWindowsSelection(original, different) {
+		if _, err := confirmWindowsPasteSelection(original, different); !errors.Is(err, ErrSourceChanged) {
 			t.Fatalf("accepted a different selection: %+v", different)
 		}
 	}
