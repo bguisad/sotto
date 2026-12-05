@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"sotto/internal/config"
+	"sotto/internal/design"
 	"sotto/internal/history"
 	"sotto/internal/mdict"
 	"sotto/internal/platform"
@@ -254,7 +255,7 @@ func (a *application) showHistory() {
 		Title: "翻译历史", Content: ui.View(view.Render), Width: historyview.DefaultWidth, Height: historyview.DefaultHeight,
 		MinWidth: historyMinWidth, MinHeight: historyMinHeight, Hidden: true, SkipTaskbar: true,
 		TitleBarStyle: mygo.TitleBarHidden, HideWindowButtons: true,
-		StateKey: "translation-history", BackgroundColor: "light-dark(#ffffff, #222325)",
+		StateKey: "translation-history", BackgroundColor: design.AppPanelBackground,
 	}))
 	a.historyWin = w
 	var returnFocus func()

@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"sotto/internal/design"
 	"sotto/internal/selection"
 )
 
@@ -32,14 +33,14 @@ func (v *bubbleView) canReplaceOriginal() bool {
 func (v *bubbleView) renderReplaceButton(c *ui.Context, p bubblePalette, title, text string) {
 	btn := ui.ButtonBase(c).Label("替换原文（"+title+"）").
 		Tooltip("替换原应用中选中的文字").Cursor(ui.CursorPointer).
-		Size(24, 24).Radius(6).Center().OnClick(func() { v.replaceOriginal(text) })
+		Size(design.IconButtonSize, design.IconButtonSize).Radius(design.IconButtonRadius).Center().OnClick(func() { v.replaceOriginal(text) })
 	color := p.icon
 	if btn.Hovered() {
 		btn.Background(p.hover)
 		color = p.iconStrong
 	}
 	btn.Children(func() {
-		ui.Icon(c, replaceIcon).Size(14, 14).TextColor(color)
+		ui.Icon(c, replaceIcon).Size(design.ActionIconSize, design.ActionIconSize).TextColor(color)
 	})
 }
 

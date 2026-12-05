@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"sotto/internal/config"
+	"sotto/internal/design"
 	"sotto/internal/history"
 	"sotto/internal/hotkey"
 	"sotto/internal/keys"
@@ -702,7 +703,7 @@ func (a *application) showSettingsWindow(source *mygo.Window, tab settings.Tab) 
 		MinHeight:       settingsMinHeight,
 		Hidden:          true,
 		StateKey:        "settings",
-		BackgroundColor: "light-dark(#ffffff, #222325)",
+		BackgroundColor: design.AppPanelBackground,
 	}))
 	a.mu.Lock()
 	a.settingsWin = w

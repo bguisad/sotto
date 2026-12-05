@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"sotto/internal/config"
+	"sotto/internal/design"
 	"sotto/internal/mdict"
 	"sotto/internal/translate"
 )
@@ -17,6 +18,7 @@ type mdictPreview struct {
 	opening     *mdict.Entry // Kept until the selected first hit opens or is dismissed.
 	view        *mygo.WebView
 	loading     bool
+	holdHeight  bool // Preserve the viewport through the initial preview of a refreshed entry.
 	failed      bool
 	close       func()
 	navigation  uint64
@@ -141,7 +143,7 @@ func (v *bubbleView) renderMDict(c *ui.Context, p bubblePalette, hit *translate.
 		} else {
 			ui.Text(c, hit.Definition).Selectable().
 				FontSize(float32(config.NormalizeBodyFontSize(v.settings.BodyFontSize))).
-				LineHeight(1.65).TextColor(p.fg).SelectionColor(p.selection)
+				LineHeight(design.BubbleResultLineHeight).TextColor(p.fg).SelectionColor(p.selection)
 		}
 		if v.mdict.failed {
 			ui.Text(c, "原版加载失败，请重试").FontSize(12).TextColor(p.muted)
@@ -184,7 +186,7 @@ func renderMDictLoading(c *ui.Context, p bubblePalette) {
 }
 
 func (v *bubbleView) renderMDictTools(c *ui.Context, p bubblePalette, hit *translate.MDictHit, ready bool) {
-	ui.Row(c).Padding(4, 0, 0, 0).AlignItems(ui.Center).Gap(6).Children(func() {
+	ui.Row(c).Margin(0, -5, 0, -5).AlignItems(ui.Center).Gap(6).Children(func() {
 		renderCopyButton(c.Key("copy"), p, "复制 "+hit.Title+" 词条", "复制词条", ready, func() {
 			v.copyMDict(c, hit)
 		})

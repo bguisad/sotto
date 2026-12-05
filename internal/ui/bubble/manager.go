@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"sotto/internal/config"
+	"sotto/internal/design"
 	"sotto/internal/platform"
 	"sotto/internal/selection"
 	"sotto/internal/usermessage"
@@ -238,11 +239,7 @@ func (m *Manager) ShowTask(cfg config.Settings, trigger, text string, anchor *An
 		b.stopHeightAnimation()
 		b.win.Hide()
 		b.keepTop = false
-		initialH := 200
-		if text != "" {
-			initialH = 240
-		}
-		b.setContentSize(480, initialH)
+		b.setContentSize(bubbleWidth, bubbleOpeningHeight(trigger, text, status))
 		m.position(b, trigger, anchor)
 		m.reflow(b, true, 0)
 		m.mu.Lock()
@@ -574,7 +571,7 @@ func (m *Manager) createTransient(cfg config.Settings) *bubble {
 			return b.win.NewWebView(mygo.WebViewOptions{
 				URL:               url,
 				Page:              mygo.PageOptions{Untrusted: true},
-				BackgroundColor:   "light-dark(#ffffff, #303132)",
+				BackgroundColor:   design.MDictPreviewBackground,
 				ScrollToContainer: true,
 			})
 		},
@@ -616,13 +613,13 @@ func (m *Manager) createTransient(cfg config.Settings) *bubble {
 			})
 		},
 	})
-	b.win = mygo.NewWindow(mygo.WindowOptions{
+	b.win = mygo.NewWindow(platform.BubbleWindow(mygo.WindowOptions{
 		Title:           "Sotto",
 		Content:         ui.View(b.view.render),
-		Width:           480,
+		Width:           bubbleWidth,
 		Height:          240,
-		MinWidth:        480,
-		MaxWidth:        480,
+		MinWidth:        bubbleWidth,
+		MaxWidth:        bubbleWidth,
 		MinHeight:       bubbleMinHeight,
 		MaxHeight:       bubbleMaxHeight,
 		DisableResize:   true, // the bubble has a fixed width
@@ -630,9 +627,9 @@ func (m *Manager) createTransient(cfg config.Settings) *bubble {
 		Frameless:       true,
 		Panel:           true, // floats over every app, out of the taskbar
 		SkipTaskbar:     true,
-		CornerRadius:    14,
-		BackgroundColor: "light-dark(#ffffff, #222325)",
-	})
+		CornerRadius:    design.BubbleRadius,
+		BackgroundColor: design.BubblePanelBackground,
+	}))
 	b.win.OnResize(func() { m.reflow(b, true, 0) })
 	b.win.OnMove(func() { m.reflow(b, false, 0) })
 	b.win.OnReadyToShow(func() {
