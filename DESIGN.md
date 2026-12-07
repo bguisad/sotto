@@ -4,12 +4,22 @@
 
 Sotto is a quiet, precise desktop utility: it stays out of the way, shows the answer immediately, and makes comparison effortless. The reusable brand system is a neutral surface ladder with a single blue signal color, system UI type, soft corners, and one speech-bubble S mark.
 
-- **Mark** — The app icon uses a rounded tile with a dark neutral gradient (`#2C2D2F` to `#202124`). A translucent rim runs around the tile, fading from cool blue (`#7DB4FF`) at the top to a faint white (`#F7FAFF`) lower down. The speech bubble uses `#2F7FE8` (`AccentLight`), and the S uses `#F7FAFF`. The 20 DIP in-app variant uses the theme accent for the bubble and the panel color for the S. The speech-bubble S is the only decorative brand element. Keep wordmarks out of the panel.
+- **Mark** — The macOS app uses the speech-bubble S on a `#1B2436` rounded tile (`rx="224"`). The Windows app, Start menu, and taskbar use the speech-bubble S on a transparent canvas. The speech bubble uses `#2F7FE8` (`AccentLight`), and the S uses `#F7FAFF`. The 20 DIP in-app variant uses the theme accent for the bubble and the panel color for the S. The speech-bubble S is the only decorative brand element. Keep wordmarks out of the panel.
 - **Color**: the blue accent belongs to the mark, the detected-language word, and focus rings. Everything else is a neutral: panel, recessed control, card title strip, card body. Never use flags, third-party service logos, or a browser-opening icon.
 - **Type**: one system sans. The reading size defaults to 14 DIP. Labels use 13 DIP and metadata uses 12 DIP. Body line height is 1.55–1.65 for Chinese.
 - **Shape** — The bubble window uses 12 DIP corners on macOS and the system’s 8 DIP corners on Windows 11. On Windows 10, MyGo clips the bubble content to 12 DIP corners when DirectComposition is available. Inside the app, bubble cards use a 10 DIP radius, settings cards 12 DIP, and icon buttons 6 DIP. A single soft shadow gives the panel elevation.
 - **Icons**: use a consistent stroke and subdued color, with stronger contrast on hover. Use `ActionIconSize` for compact actions.
 - **Voice**: direct Simplified Chinese; controls name their action; errors name the problem and the recovery.
+
+### Icon assets
+
+| Directory | Artwork and usage |
+|---|---|
+| [`resources/icons/app`](resources/icons/app) | `app-icon.svg` supplies the 1024 px PNG for macOS development and the README, plus the ICNS for macOS releases. `app-icon-windows.svg` supplies the transparent 1024 px PNG for the Windows executable, installer, and updater. |
+| [`resources/icons/tray`](resources/icons/tray) | Each platform has filled and outline variants. The PNG exports are 36 px on macOS and 64 px on Windows. |
+| [`resources/icons/ui`](resources/icons/ui) | The bubble header and selection button embed these theme-aware SVGs directly. |
+
+Edit the SVG and refresh its PNG or ICNS exports in the same change. Keep the exports checked in so builds can use them on either platform. MyGo packages the application icons, and Go embeds the runtime artwork through explicit paths and platform-specific files.
 
 ### Applying the brand
 
