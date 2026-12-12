@@ -68,6 +68,7 @@ type ServiceChanges struct {
 	Port        *string
 	Model       *string
 	Prompt      *config.PromptSettings
+	Manual      *bool
 	Credentials map[string]string
 }
 
@@ -899,6 +900,27 @@ func (v *View) editServicePrompt(name string, value config.PromptSettings) {
 	v.updateServiceDraftLocked(name, draft)
 }
 
+func (v *View) editServiceExecution(name string, manual bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.canEditServiceLocked(name) {
+		return
+	}
+	next := v.settings.Clone()
+	item := next.Services.Find(name)
+	if item == nil || item.Manual == manual {
+		return
+	}
+	item.Manual = manual
+	v.enqueueSettingsWriteLocked(next, func() error {
+		if v.actions.SaveService == nil {
+			return errors.New("无法写入服务配置")
+		}
+		_, err := v.actions.SaveService(name, ServiceChanges{Manual: &manual})
+		return err
+	})
+}
+
 func (v *View) editServiceCredential(name, field, value string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -959,6 +981,13 @@ func (v *View) readServiceSettingsLocked(name string, disabled bool) {
 	}
 	pending := v.settings
 	pending.Services = current.Services.ApplyLayout(pending.Services)
+	// Only this service was locked for editing. Other switches may have
+	// newer values waiting behind this save in the settings queue.
+	for i, item := range pending.Services {
+		if item.ID != name {
+			pending.Services[i].Manual = v.settings.Services.IsManual(item.ID)
+		}
+	}
 	if disabled {
 		if item := pending.Services.Find(name); item != nil {
 			item.Enabled = false

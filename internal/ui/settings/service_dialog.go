@@ -278,25 +278,7 @@ func (v *View) renderAddServiceDialogForm(c *ui.Context, p settingsPalette, cfg 
 		ui.Scroll(c.Key("add-form-scroll:" + svc)).FillWidth().MaxHeight(max(float32(150), maxH-148)).Children(func() {
 			ui.Column(c).FillWidth().Padding(2, 12, 2, 2).Gap(12).Children(func() {
 				if len(fields) != 0 {
-					ui.Row(c.Key("keyring")).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Text(c, "凭证保存在系统密钥环").FontSize(12).TextColor(p.muted).SingleLine()
-						ui.Spacer(c)
-						if !hasServiceConsole(cfg.Services, svc, draft) {
-							return
-						}
-						targetSvc := svc
-						if config.IsOpenAICompatibleID(svc) {
-							targetSvc = "openai"
-						}
-						link := ui.ButtonBase(c.Key("console")).Label("前往控制台获取凭证").Cursor(ui.CursorPointer).Padding(2, 0)
-						link.OnClick(func() { v.openKeyPageAsync(targetSvc) })
-						link.Children(func() {
-							txt := ui.Text(c, "前往控制台获取凭证").FontSize(12).TextColor(p.accentText).SingleLine()
-							if link.Hovered() {
-								txt.Underline()
-							}
-						})
-					})
+					ui.Text(c, "凭证保存在系统密钥环").FontSize(12).TextColor(p.muted).SingleLine()
 				}
 
 				if credErr != "" {
