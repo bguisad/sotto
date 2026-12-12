@@ -41,7 +41,7 @@ func TestHistoryRecoveryUsesDatabaseDirectorySettings(t *testing.T) {
 	}
 	key := history.Key{Text: "old", SourceLang: "en", TargetLang: "ja"}
 	r := seed.Begin(key, nil)
-	if ok, err := seed.Record(ctx, r, "google", "古い", history.ResultTranslation); !ok || err != nil {
+	if ok, err := seed.Record(ctx, r, history.Task{Provider: "google"}, "古い", history.ResultText); !ok || err != nil {
 		t.Fatalf("seed: %v, %v", ok, err)
 	}
 	r.Done()
@@ -161,10 +161,10 @@ func TestRecordOnlyCopyableFinalTranslations(t *testing.T) {
 	}
 	defer store.Close()
 	a := &application{history: store}
-	order := []string{"deepl", "youdaoweb", "google", "dictionary"}
-	req := a.beginHistory("  user_name\n", translate.Request{
+	services := config.Default().Services.Reorder("deepl", "youdaoweb", "google", "dictionary")
+	req := a.beginHistory(translate.Request{Original: "  user_name\n",
 		Text: "user name", SourceLang: "auto", TargetLang: "zh-HANS",
-	}, order)
+	}, services)
 	defer req.Done()
 	a.recordTranslation(ctx, req, translate.Result{Service: "deepl", Text: "part", Streaming: true})
 	a.recordTranslation(ctx, req, translate.Result{Service: "google", Text: "partial", Err: "offline"})
@@ -192,7 +192,7 @@ func TestRecordOnlyCopyableFinalTranslations(t *testing.T) {
 		t.Fatalf("stored original: %+v, %v", rows, err)
 	}
 	got, err := store.Results(ctx, rows[0].ID)
-	if err != nil || len(got) != 3 || got[0].Type != history.ResultTranslation || got[0].Text != "complete\nresult" ||
+	if err != nil || len(got) != 3 || got[0].Type != history.ResultText || got[0].Text != "complete\nresult" ||
 		got[1].Type != history.ResultDictionary || got[1].Text != "user\n英 /ˈjuːzə/  美 /ˈjuːzər/\n词义\n\n例句\nA user.\n一位用户。" ||
 		got[2].Type != history.ResultDictionary || got[2].Text != "user name\n本地词典：术语" {
 		t.Fatalf("copyable results: %+v, %v", got, err)
@@ -318,8 +318,8 @@ func TestHistoryRetranslatesOnlyChosenProvider(t *testing.T) {
 	cfg.Services.Find("openai").BaseURL = server.URL
 	a := &application{cfg: cfg, history: store, keys: &serviceTestKeyring{values: map[string]string{keys.OpenAIKey: "fixture"}}}
 	// Cyrillic script alone must not turn automatic detection into a Russian source on retry.
-	r := a.beginHistory("Привіт", translate.Request{Text: "Привіт", SourceLang: "auto", TargetLang: "ja"}, cfg.Services.IDs())
-	if ok, err := store.Record(ctx, r, "deepl", "以前の訳", history.ResultTranslation); err != nil || !ok {
+	r := a.beginHistory(translate.Request{Original: "Привіт", SourceLang: "auto", TargetLang: "ja"}, cfg.Services)
+	if ok, err := store.Record(ctx, r, history.Task{Provider: "deepl"}, "以前の訳", history.ResultText); err != nil || !ok {
 		t.Fatalf("seed: %v, %v", ok, err)
 	}
 	r.Done()
@@ -331,22 +331,24 @@ func TestHistoryRetranslatesOnlyChosenProvider(t *testing.T) {
 	if entry.SourceLang != "auto" {
 		t.Fatalf("stored source = %q", entry.SourceLang)
 	}
-	if _, err := a.retranslateHistory(ctx, entry, "openai"); err == nil || calls.Load() != 0 {
+	if _, err := a.retranslateHistory(ctx, entry, history.Task{Provider: "openai"}); err == nil || calls.Load() != 0 {
 		t.Fatalf("a disabled provider was dispatched: calls=%d, err=%v", calls.Load(), err)
 	}
+	// A saved translation still retries as translation after the service changes mode.
+	cfg.Services.Find("openai").Prompt.Mode = config.Summarize
 	cfg.Services = cfg.Services.WithEnabled("openai", "dictionary")
 	a.cfg = cfg
-	if result, err := a.retranslateHistory(ctx, entry, "openai"); err != nil || result.Text != "" {
+	if result, err := a.retranslateHistory(ctx, entry, history.Task{Provider: "openai"}); err != nil || result.Text != "" {
 		t.Fatalf("retranslation: %+v, %v", result, err)
 	}
 	before, err := store.Results(ctx, entry.ID)
 	if err != nil || len(before) != 2 || before[0].Provider != "deepl" || before[1].Provider != "openai" ||
-		before[1].Type != history.ResultTranslation || before[1].Text != "こんにちは" ||
-		!slices.Equal(a.settings().Services.EnabledIDs(), cfg.Services.EnabledIDs()) {
+		before[1].Type != history.ResultText || before[1].Text != "こんにちは" ||
+		a.settings().Services.PromptFor("openai").Mode != config.Summarize || !slices.Equal(a.settings().Services.EnabledIDs(), cfg.Services.EnabledIDs()) {
 		t.Fatalf("retranslation changed other results or defaults: %+v, %v", before, err)
 	}
 	offline.Store(true)
-	if _, err := a.retranslateHistory(ctx, entry, "openai"); err == nil {
+	if _, err := a.retranslateHistory(ctx, entry, history.Task{Provider: "openai"}); err == nil {
 		t.Fatal("expected provider error")
 	}
 	after, err := store.Results(ctx, entry.ID)
@@ -356,7 +358,7 @@ func TestHistoryRetranslatesOnlyChosenProvider(t *testing.T) {
 	if err := store.Delete(ctx, entry.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.retranslateHistory(ctx, entry, "openai"); !errors.Is(err, history.ErrMissing) || calls.Load() != 2 {
+	if _, err := a.retranslateHistory(ctx, entry, history.Task{Provider: "openai"}); !errors.Is(err, history.ErrMissing) || calls.Load() != 2 {
 		t.Fatalf("stale retry contacted provider: %d, %v", calls.Load(), err)
 	}
 }
@@ -392,7 +394,7 @@ func TestHistoryCustomServiceRenameRetryAndDelete(t *testing.T) {
 	}
 	a.history = openStore()
 	defer func() { _ = a.history.Close() }()
-	r := a.beginHistory("hello", translate.Request{SourceLang: "en", TargetLang: "ja"}, cfg.Services.IDs())
+	r := a.beginHistory(translate.Request{Original: "hello", SourceLang: "en", TargetLang: "ja"}, cfg.Services)
 	a.recordTranslation(ctx, r, translate.Result{Service: first, Text: "old alpha"})
 	a.recordTranslation(ctx, r, translate.Result{Service: second, Text: "old beta"})
 	r.Done()
@@ -402,11 +404,11 @@ func TestHistoryCustomServiceRenameRetryAndDelete(t *testing.T) {
 		t.Fatal(err)
 	}
 	matches, err := a.history.List(ctx, "old beta", history.Cursor{}, 10)
-	if err != nil || len(matches) != 1 || matches[0].SnippetProvider != second {
+	if err != nil || len(matches) != 1 || matches[0].SnippetTask.Provider != second {
 		t.Fatalf("search found %+v, %v", matches, err)
 	}
 	entry := matches[0]
-	if _, err := a.retranslateHistory(ctx, entry, first); err != nil {
+	if _, err := a.retranslateHistory(ctx, entry, history.Task{Provider: first}); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.DeleteService(first); err != nil {
@@ -420,11 +422,11 @@ func TestHistoryCustomServiceRenameRetryAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.retranslateHistory(ctx, entry, first); err == nil || calls.Load() != 1 {
+	if _, err := a.retranslateHistory(ctx, entry, history.Task{Provider: first}); err == nil || calls.Load() != 1 {
 		t.Fatalf("deleted provider retried: err=%v, calls=%d", err, calls.Load())
 	}
 	for id, want := range map[string]string{first: "updated alpha", second: "old beta"} {
-		got, err := a.history.CopyText(ctx, entry.ID, id)
+		got, err := a.history.CopyText(ctx, entry.ID, history.Task{Provider: id})
 		if err != nil || got != want {
 			t.Fatalf("copy %s after reopening: %q, %v", id, got, err)
 		}
@@ -553,7 +555,7 @@ func TestHistoryDictionaryRetranslationRejectsNonWordEntry(t *testing.T) {
 	a := &application{cfg: cfg, history: store}
 
 	r := store.Begin(history.Key{Text: "hello world", SourceLang: "en", TargetLang: "zh-HANS"}, cfg.Services.IDs())
-	if ok, err := store.Record(ctx, r, "deepl", "你好世界", history.ResultTranslation); err != nil || !ok {
+	if ok, err := store.Record(ctx, r, history.Task{Provider: "deepl"}, "你好世界", history.ResultText); err != nil || !ok {
 		t.Fatalf("seed: %v, %v", ok, err)
 	}
 	r.Done()
@@ -562,7 +564,7 @@ func TestHistoryDictionaryRetranslationRejectsNonWordEntry(t *testing.T) {
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("list: %+v, %v", entries, err)
 	}
-	if _, err := a.retranslateHistory(ctx, entries[0], "dictionary"); err == nil || !strings.Contains(err.Error(), "单个英文单词") {
+	if _, err := a.retranslateHistory(ctx, entries[0], history.Task{Provider: "dictionary"}); err == nil || !strings.Contains(err.Error(), "单个英文单词") {
 		t.Fatalf("dictionary retranslate on phrase = %v, want single-word error", err)
 	}
 }
@@ -590,5 +592,51 @@ func TestHistoryMDictSummary(t *testing.T) {
 				t.Fatalf("history result = (%q, %d), want text %q", text, kind, tc.want)
 			}
 		})
+	}
+}
+
+func TestHistoryCustomRetryPreservesOriginal(t *testing.T) {
+	// Trimming the history key lost the first line's indentation and merged distinct inputs.
+	ctx := t.Context()
+	store, err := history.Open(ctx, t.TempDir(), history.Policy{Enabled: true}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	const original = "    getUserInfo\n"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct{ Messages []struct{ Content string } }
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || len(payload.Messages) != 1 || payload.Messages[0].Content != "review:\n"+original {
+			t.Errorf("retry lost formatting or used the wrong instructions: %#v, %v", payload, err)
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":"reviewed"}}]}`)
+	}))
+	defer server.Close()
+	cfg := config.Default()
+	cfg.Services = cfg.Services.WithEnabled("google", "openai")
+	service := cfg.Services.Find("openai")
+	service.BaseURL = server.URL
+	service.Prompt = config.PromptSettings{Mode: config.Custom, Custom: "old: {{text}}"}
+	a := &application{cfg: cfg, history: store, keys: &serviceTestKeyring{values: map[string]string{keys.OpenAIKey: "fixture"}}}
+	task := history.Task{Provider: "openai", Mode: config.Custom}
+	for _, text := range []string{original, strings.TrimSpace(original)} {
+		request, err := prepareServiceRequest(text, "", "", cfg, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := a.beginHistory(request, cfg.Services)
+		a.recordTranslation(ctx, r, translate.Result{Service: task.Provider, Mode: task.Mode, Text: "old"})
+		r.Done()
+	}
+	entries, err := store.List(ctx, "", history.Cursor{}, 10)
+	if err != nil || len(entries) != 2 || entries[1].Text != original {
+		t.Fatalf("distinct inputs: %+v, %v", entries, err)
+	}
+	service.Prompt = config.PromptSettings{Mode: config.Summarize, Custom: "review:\n{{text}}"}
+	if result, err := a.retranslateHistory(ctx, entries[1], task); err != nil || result.Text != "" {
+		t.Fatalf("retry: %+v, %v", result, err)
+	}
+	if got, err := store.CopyText(ctx, entries[1].ID, task); err != nil || got != "reviewed" {
+		t.Fatalf("retry did not update the original row: %q, %v", got, err)
 	}
 }

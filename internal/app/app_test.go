@@ -395,7 +395,7 @@ func TestSelectionFeedbackByMode(t *testing.T) {
 		{"oversized unrestored copy", selection.Selection{Text: strings.Repeat("字", translate.MaxInputRunes+1), ClipboardNotRestored: true}, nil, false, "", translate.UserMessage(translate.ErrInputLimit) + "\n" + warning, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			text, status := selectionContent(tc.sel, tc.err, tc.minimal)
+			text, status := selectionContent(tc.sel, tc.err, tc.minimal, nil)
 			if text != tc.wantText || status.Message != tc.wantMessage || (!tc.minimal && status.Phase == bubble.PhaseScreenshotRetry) != tc.wantScreenshot ||
 				(status.Phase != "") != (tc.wantText == "") {
 				t.Fatalf("text=%q status=%+v", text, status)
@@ -410,5 +410,41 @@ func TestSnapshotFailureOffersRetryOnlyForTemporaryFailure(t *testing.T) {
 	temporary := snapshotFailureStatus(context.DeadlineExceeded)
 	if limit.Phase != "error" || temporary.Phase != bubble.PhaseScreenshotRetry {
 		t.Fatalf("limit=%+v temporary=%+v", limit, temporary)
+	}
+}
+
+func TestCleanupOnlyBlocksTranslation(t *testing.T) {
+	// Markdown-only input can be removed by translation cleanup but still be valid for another task.
+	cfg := config.Default()
+	cfg.Translation.Input.StripMarkdown = true
+	cfg.Services = cfg.Services.WithEnabled("openai", "google")
+	cfg.Services.Find("openai").Prompt.Mode = config.Polish
+	const original = "  ---\n"
+	req, err := prepareServiceRequest(original, "", "", cfg, "")
+	if err != nil || req.Original != original || !errors.Is(req.TranslationErr, translate.ErrEmptySource) {
+		t.Fatalf("request %+v, %v", req, err)
+	}
+	if _, err := prepareServiceRequest(original, "", "", cfg, "google"); !errors.Is(err, translate.ErrEmptySource) {
+		t.Fatalf("translation-only retry: %v", err)
+	}
+	if _, err := prepareServiceRequest(strings.Repeat("x", translate.MaxInputRunes+1), "", "", cfg, "openai"); !errors.Is(err, translate.ErrInputLimit) {
+		t.Fatalf("raw input limit: %v", err)
+	}
+}
+
+func TestSelectionKeepsDocumentFormatting(t *testing.T) {
+	// Trimming before dispatch removed indentation from the first line of a selection.
+	sel := selection.Selection{Text: "\ufeff    getUserInfo\r\n"}
+	services := config.Default().Services.WithEnabled("openai", "google")
+	services.Find("openai").Prompt.Mode = config.Polish
+	text, status := selectionContent(sel, nil, false, services)
+	if status.Message != "" || text != "    getUserInfo\n" {
+		t.Fatalf("selection %q, status %+v", text, status)
+	}
+	if got, _ := selectionContent(sel, nil, true, services); got != "getUserInfo" {
+		t.Fatalf("minimal selection %q", got)
+	}
+	if got, _ := selectionContent(sel, nil, false, services.WithEnabled("google")); got != "getUserInfo" {
+		t.Fatalf("translation-only selection %q", got)
 	}
 }

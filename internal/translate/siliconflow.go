@@ -37,24 +37,16 @@ func (s SiliconFlow) translate(ctx context.Context, req Request, k KeyStore, cfg
 	if key == "" {
 		return Result{}, ErrNotConfigured
 	}
-	target := englishName(req.TargetLang)
-	if target == "" {
-		return Result{}, unsupported(service, req.TargetLang)
+	chat, err := prepareChat(req, cfg, s.Name(), service)
+	if err != nil {
+		return Result{}, err
 	}
 	model := strings.TrimSpace(cfg.Services.ModelName(s.Name()))
 	if model == "" {
 		model = config.DefaultSiliconFlowModel
 	}
-	instructions := cfg.TranslationInstructionsFor(s.Name())
-	var messages []map[string]string
-	if strings.TrimPrefix(model, "Pro/") == config.DefaultSiliconFlowModel {
-		messages = []map[string]string{{"role": "user", "content": hunyuanTranslationPrompt(req, target, instructions)}}
-	} else {
-		messages = translationMessages(req, target, instructions)
-	}
 	payload := map[string]any{
 		"model":       model,
-		"messages":    messages,
 		"temperature": 0.1,
 	}
 	// These original Qwen3 models support switching off reasoning. Do not
@@ -69,10 +61,5 @@ func (s SiliconFlow) translate(ctx context.Context, req Request, k KeyStore, cfg
 	if endpoint == "" {
 		endpoint = siliconFlowEndpoint
 	}
-	choice, err := requestChatCompletion(ctx, s.Client, endpoint, key, payload, service, stream, func(text string) {
-		if emit != nil {
-			emit(Result{Service: s.Name(), Text: strings.TrimSpace(text), Streaming: true})
-		}
-	})
-	return Result{Service: s.Name(), Text: strings.TrimSpace(choice.Message.Content)}, err
+	return chat.complete(ctx, s.Client, endpoint, key, payload, stream, emit)
 }

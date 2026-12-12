@@ -57,9 +57,9 @@ func (o OpenAI) translate(ctx context.Context, req Request, k KeyStore, cfg conf
 	if key == "" {
 		return Result{}, ErrNotConfigured
 	}
-	target := englishName(req.TargetLang)
-	if target == "" {
-		return Result{}, unsupported(label, req.TargetLang)
+	chat, err := prepareChat(req, cfg, serviceID, label)
+	if err != nil {
+		return Result{}, err
 	}
 	base := opts.BaseURL
 	if base == "" {
@@ -83,20 +83,35 @@ func (o OpenAI) translate(ctx context.Context, req Request, k KeyStore, cfg conf
 	}
 	payload := map[string]any{
 		"model":       model,
-		"messages":    translationMessages(req, target, cfg.TranslationInstructionsFor(serviceID)),
 		"temperature": 0.1,
 	}
-	choice, err := requestChatCompletionWithSchema(ctx, o.Client, endpoint.String(), key, payload, label, "OpenAI", stream, func(text string) {
-		if emit != nil {
-			emit(Result{Service: serviceID, Text: cleanOpenAIText(text), Streaming: true})
-		}
-	})
-	// The reply may wrap the translation in quotes despite the prompt.
-	return Result{Service: serviceID, Text: cleanOpenAIText(choice.Message.Content)}, err
+	return chat.complete(ctx, o.Client, endpoint.String(), key, payload, stream, emit)
 }
 
-func cleanOpenAIText(text string) string {
-	return strings.Trim(strings.TrimSpace(text), "\"'“”‘’")
+func (chat chatPrompt) complete(ctx context.Context, client *http.Client, endpoint, key string, payload map[string]any, stream bool, emit func(Result)) (Result, error) {
+	payload["messages"] = chat.messages
+	schema := chat.label
+	if config.IsOpenAICompatibleID(chat.id) {
+		schema = "OpenAI"
+	}
+	choice, err := requestChatCompletionWithSchema(ctx, client, endpoint, key, payload, chat.label, schema, stream, func(text string) {
+		if emit != nil {
+			emit(chat.result(text, true))
+		}
+	})
+	return chat.result(choice.Message.Content, false), err
+}
+
+// Preserve formatting for whole-document tasks, including streamed code.
+func (chat chatPrompt) result(text string, streaming bool) Result {
+	if chat.mode == config.Translate {
+		text = strings.TrimSpace(text)
+		if config.IsOpenAICompatibleID(chat.id) || chat.id == "magpie" {
+			// These providers sometimes wrap translations in quotes despite the prompt.
+			text = strings.Trim(text, "\"'“”‘’")
+		}
+	}
+	return Result{Service: chat.id, Mode: chat.mode, Text: text, Streaming: streaming}
 }
 
 type chatChoice struct {

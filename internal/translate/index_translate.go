@@ -3,7 +3,6 @@ package translate
 import (
 	"context"
 	"net/http"
-	"strings"
 
 	"sotto/internal/config"
 )
@@ -33,14 +32,12 @@ func (t IndexTranslate) Stream(ctx context.Context, req Request, k KeyStore, cfg
 
 func (t IndexTranslate) translate(ctx context.Context, req Request, _ KeyStore, cfg config.Settings, stream bool, emit func(Result)) (Result, error) {
 	const service = "B站翻译"
-	target := englishName(req.TargetLang)
-	if target == "" {
-		return Result{}, unsupported(service, req.TargetLang)
+	chat, err := prepareChat(req, cfg, t.Name(), service)
+	if err != nil {
+		return Result{}, err
 	}
-	prompt := indexTranslationPrompt(req, target, cfg.TranslationInstructionsFor(t.Name()))
 	payload := map[string]any{
 		"model":       indexModel,
-		"messages":    []map[string]string{{"role": "user", "content": prompt}},
 		"temperature": 0,
 		// The public API's reasoning output can otherwise replace the translation.
 		"chat_template_kwargs": map[string]bool{"enable_thinking": false},
@@ -49,10 +46,5 @@ func (t IndexTranslate) translate(ctx context.Context, req Request, _ KeyStore, 
 	if endpoint == "" {
 		endpoint = indexEndpoint
 	}
-	choice, err := requestChatCompletion(ctx, t.Client, endpoint, "", payload, service, stream, func(text string) {
-		if emit != nil {
-			emit(Result{Service: t.Name(), Text: strings.TrimSpace(text), Streaming: true})
-		}
-	})
-	return Result{Service: t.Name(), Text: strings.TrimSpace(choice.Message.Content)}, err
+	return chat.complete(ctx, t.Client, endpoint, "", payload, stream, emit)
 }

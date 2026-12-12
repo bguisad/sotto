@@ -228,3 +228,49 @@ func TestLanguageMapping(t *testing.T) {
 		t.Errorf("unknown detected language should map to empty, got %q", got)
 	}
 }
+
+func TestFanOutPreservesWholeDocument(t *testing.T) {
+	// A summary must see the complete original, even alongside a chunked translation.
+	cfg := config.Default()
+	cfg.Services = cfg.Services.WithEnabled("google", "openai", "zhipu")
+	cfg.Services.Find("openai").Prompt.Mode = config.Summarize
+	cfg.Services.Find("zhipu").Prompt.Mode = config.Polish
+	google, summary, polish := &recordingTranslator{name: "google"}, &recordingTranslator{name: "openai"}, &recordingTranslator{name: "zhipu"}
+	original := strings.Repeat("## Paragraph\n", 500)
+	cleaned := strings.Repeat("Paragraph ", 500)
+	RunWith(t.Context(), []Translator{google, summary, polish}, cfg, nil, Request{Text: cleaned, Original: original}, func(Result) {})
+	if len(google.texts) < 2 || strings.Join(google.texts, "") != cleaned || !reflect.DeepEqual(summary.texts, []string{original}) || !reflect.DeepEqual(polish.texts, summary.texts) {
+		t.Fatalf("requests: %d %d %d", len(google.texts), len(summary.texts), len(polish.texts))
+	}
+}
+
+func TestFanOutIsolatesInputErrors(t *testing.T) {
+	// A cleanup failure must not block a summary or send empty text to the translator.
+	cfg := config.Default()
+	cfg.Services = cfg.Services.WithEnabled("google", "openai")
+	cfg.Services.Find("openai").Prompt.Mode = config.Summarize
+	google, summary := &recordingTranslator{name: "google"}, &recordingTranslator{name: "openai"}
+	req := Request{Original: "  ---\n", TranslationErr: ErrEmptySource}
+	var mu sync.Mutex
+	got := make(map[string]Result)
+	RunWith(t.Context(), []Translator{google, summary}, cfg, nil, req, func(r Result) {
+		mu.Lock()
+		got[r.Service] = r
+		mu.Unlock()
+	})
+	if len(google.texts) != 0 || got["google"].Err != UserMessage(ErrEmptySource) {
+		t.Fatalf("translation: %+v, requests: %q", got["google"], google.texts)
+	}
+	if result := got["openai"]; result.Mode != config.Summarize || result.Err != "" || result.Text != "["+req.Original+"]" {
+		t.Fatalf("summary: %+v", result)
+	}
+
+	// An oversized original must not bypass the limit through a short cleaned input.
+	summary.texts = nil
+	req = Request{Text: "short", Original: strings.Repeat("x", MaxInputRunes+1)}
+	var result Result
+	RunWith(t.Context(), []Translator{summary}, cfg, nil, req, func(r Result) { result = r })
+	if len(summary.texts) != 0 || result.Mode != config.Summarize || result.Err != UserMessage(ErrInputLimit) {
+		t.Fatalf("summary: %v, requests: %d", result.Err, len(summary.texts))
+	}
+}

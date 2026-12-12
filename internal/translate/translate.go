@@ -3,6 +3,7 @@
 package translate
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,8 @@ import (
 
 // Request is one translation to fan out to every enabled service.
 type Request struct {
+	Original        string // original input for whole-document tasks
+	TranslationErr  error  // cleanup failure isolated from whole-document tasks
 	Text            string
 	SourceLang      string // app-internal code, "auto" to detect
 	TargetLang      string // app-internal code
@@ -29,13 +32,14 @@ type Request struct {
 // Result is one service's answer. Err carries a user-facing message from
 // UserMessage when the service failed.
 type Result struct {
-	Dictionary   *DictionaryEntry `json:"dictionary,omitempty"`
-	MDict        *MDictResult     `json:"mdict,omitempty"`
-	Streaming    bool             `json:"streaming"` // true until the terminal result
-	Service      string           `json:"service"`
-	Text         string           `json:"text"`
-	DetectedLang string           `json:"detectedLang"`
-	Err          string           `json:"err"`
+	Mode         config.PromptMode `json:"mode,omitempty"`
+	Dictionary   *DictionaryEntry  `json:"dictionary,omitempty"`
+	MDict        *MDictResult      `json:"mdict,omitempty"`
+	Streaming    bool              `json:"streaming"` // true until the terminal result
+	Service      string            `json:"service"`
+	Text         string            `json:"text"`
+	DetectedLang string            `json:"detectedLang"`
+	Err          string            `json:"err"`
 }
 
 // KeyStore reads service credentials, by the names in internal/keys.
@@ -115,10 +119,10 @@ func Configured(cfg config.Settings, k KeyStore) []string {
 	return out
 }
 
-// EnabledProviders follows the configured card order, excluding the dictionary.
+// EnabledProviders lists translation candidates for the minimal overlay in card order.
 func EnabledProviders(settings config.ServiceSettings) []Translator {
 	return slices.DeleteFunc(enabledTranslators(translatorsFor(settings, nil), settings), func(service Translator) bool {
-		return service.Name() == "dictionary"
+		return service.Name() == "dictionary" || settings.PromptFor(service.Name()).Mode != config.Translate
 	})
 }
 
@@ -149,32 +153,47 @@ func Test(ctx context.Context, name string, cfg config.Settings, k KeyStore) err
 
 // RunWith runs the configured members of the supplied service list.
 func RunWith(ctx context.Context, all []Translator, cfg config.Settings, k KeyStore, req Request, emit func(Result)) {
-	parts, inputErr := prepareParts(req.Text)
+	// Prepare each input only if a service needs it, sharing the split across translators.
+	var chunks, document []string
+	translationErr := req.TranslationErr
+	var documentErr error
 	var wg sync.WaitGroup
 	for _, t := range enabledTranslators(all, cfg.Services) {
-		if inputErr != nil {
-			if ctx.Err() == nil {
-				emit(Result{Service: t.Name(), Err: UserMessage(inputErr)})
+		id := t.Name()
+		mode := cfg.Services.PromptFor(id).Mode
+		var parts []string
+		var err error
+		if mode == config.Translate {
+			if chunks == nil && translationErr == nil {
+				chunks, translationErr = prepareParts(req.Text)
 			}
+			parts, err = chunks, translationErr
+		} else {
+			if document == nil {
+				document = []string{cmp.Or(req.Original, req.Text)}
+				documentErr = ValidateInput(document[0])
+			}
+			parts, err = document, documentErr
+		}
+		if err == nil {
+			err = credentialError(k, id)
+		}
+		if err == nil && !t.Available(k, cfg) {
+			err = ErrNotConfigured
+		}
+		// Keep streamed snapshots, failures and terminal results tied to the same task.
+		publish := func(result Result) {
+			if ctx.Err() == nil {
+				result.Service, result.Mode = id, mode
+				emit(result)
+			}
+		}
+		if err != nil {
+			publish(Result{Err: UserMessage(err)})
 			continue
 		}
-		if err := credentialError(k, t.Name()); err != nil {
-			if ctx.Err() == nil {
-				emit(Result{Service: t.Name(), Err: UserMessage(err)})
-			}
-			continue
-		}
-		if !t.Available(k, cfg) {
-			if ctx.Err() == nil {
-				emit(Result{Service: t.Name(), Err: UserMessage(ErrNotConfigured)})
-			}
-			continue
-		}
-		t := t
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			progress, stopProgress := streamProgressWithPrefix(ctx, emit)
+		wg.Go(func() {
+			progress, stopProgress := streamProgressWithPrefix(ctx, publish)
 			res, err := translateParts(ctx, t, req, k, cfg, parts, progress)
 			// Stop scheduled partials before the terminal result can enable actions.
 			stopProgress()
@@ -182,12 +201,10 @@ func RunWith(ctx context.Context, all []Translator, cfg config.Settings, k KeySt
 				return
 			}
 			if err != nil {
-				res.Service, res.Err, res.Streaming = t.Name(), UserMessage(err), false
+				res.Err, res.Streaming = UserMessage(err), false
 			}
-			if ctx.Err() == nil {
-				emit(res)
-			}
-		}()
+			publish(res)
+		})
 	}
 	wg.Wait()
 }
@@ -245,7 +262,7 @@ func streamProgressWithPrefix(ctx context.Context, emit func(Result)) (func(stri
 	return progress, stop
 }
 
-// translateParts sends the shared source chunks sequentially and joins their
+// translateParts sends the selected source chunks sequentially and joins their
 // results, preserving completed output when a later request fails.
 func translateParts(ctx context.Context, t Translator, req Request, k KeyStore, cfg config.Settings, parts []string, emit func(string, Result)) (Result, error) {
 	if len(parts) > 1 {
@@ -356,9 +373,9 @@ func UserMessage(err error) string {
 	case errors.Is(err, ErrEmptySource):
 		return "清理后的原文为空，请修改原文或调整命名转换设置"
 	case errors.Is(err, ErrInputLimit):
-		return "原文过长，单次最多翻译 18000 个字符，请分次提交"
+		return "原文过长，单次最多处理 18000 个字符，请分次提交"
 	case errors.Is(err, ErrResultLimit):
-		return "译文过长，已停止生成；请缩短原文后重试"
+		return "结果过长，已停止生成，请缩短原文后重试"
 	case errors.Is(err, keys.ErrUnavailable):
 		return "系统凭据暂时无法读取，请解锁钥匙串或检查系统凭据后重试"
 	case errors.Is(err, ErrQuota):
@@ -370,7 +387,7 @@ func UserMessage(err error) string {
 	case errors.Is(err, ErrNotConfigured):
 		return "未配置"
 	case errors.Is(err, ErrGenerationTimeout):
-		return "生成超时，译文未完成，请重试"
+		return "生成超时，请重试"
 	case err == nil:
 		return ""
 	default:

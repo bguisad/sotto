@@ -200,25 +200,19 @@ func (m Magpie) Stream(ctx context.Context, req Request, _ KeyStore, cfg config.
 }
 
 func (m Magpie) translate(ctx context.Context, req Request, cfg config.Settings, stream bool, emit func(Result)) (Result, error) {
-	target := englishName(req.TargetLang)
-	if target == "" {
-		return Result{}, unsupported("Magpie", req.TargetLang)
+	chat, err := prepareChat(req, cfg, m.Name(), "Magpie")
+	if err != nil {
+		return Result{}, err
 	}
-	m, err := m.Connect(ctx, cfg.Services.MagpieOptions())
+	m, err = m.Connect(ctx, cfg.Services.MagpieOptions())
 	if err != nil {
 		return Result{}, err
 	}
 	payload := map[string]any{
-		"model":    m.model,
-		"messages": translationMessages(req, target, cfg.TranslationInstructionsFor(m.Name())),
+		"model": m.model,
 	}
 	if m.disableReasoning {
 		payload["reasoning_effort"] = "none"
 	}
-	choice, err := requestChatCompletion(ctx, magpieHTTPClient, m.endpoint, magpieClientID, payload, "Magpie", stream, func(text string) {
-		if emit != nil {
-			emit(Result{Service: m.Name(), Text: cleanOpenAIText(text), Streaming: true})
-		}
-	})
-	return Result{Service: m.Name(), Text: cleanOpenAIText(choice.Message.Content)}, err
+	return chat.complete(ctx, magpieHTTPClient, m.endpoint, magpieClientID, payload, stream, emit)
 }
