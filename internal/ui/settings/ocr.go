@@ -2,6 +2,7 @@ package settings
 
 import (
 	"context"
+	"maps"
 	"net/url"
 	"strings"
 	"time"
@@ -55,9 +56,32 @@ func (v *View) editOCR(s config.OCRService) {
 	}
 }
 
+func (v *View) refreshOCRCredentialsLocked() {
+	read := v.actions.OCRCredentialIssues
+	if read == nil {
+		return
+	}
+	generation := v.windowGeneration
+	// Keep the last result while refreshing. Engine changes always recheck
+	// credentials against the current endpoint on the settings writer.
+	v.enqueueTaskLocked(func() {
+		issues := read()
+		v.mu.Lock()
+		if v.disposed || generation != v.windowGeneration || v.activeTab != TabOCR {
+			v.mu.Unlock()
+			return
+		}
+		v.ocrIssues = issues
+		v.mu.Unlock()
+		v.invalidate()
+	})
+}
+
 func (v *View) renderOCR(c *ui.Context, p settingsPalette, goos string) {
 	v.mu.Lock()
 	cfg := v.settings.OCR
+	issues := v.ocrIssues
+	loading := issues == nil && v.actions.OCRCredentialIssues != nil
 	v.mu.Unlock()
 	renderSettingsHeading(c, p, "文字识别", "截图识字和截图翻译共用同一引擎，切换后立即生效", settingsPageTitleSize)
 	selected := cfg.Engine
@@ -138,11 +162,16 @@ func (v *View) renderOCR(c *ui.Context, p settingsPalette, goos string) {
 					continue
 				}
 				summary, _ := ocrServiceHint(s)
-				err := s.Validate()
-				if err != nil {
-					summary = usermessage.Format("配置不完整", err)
+				issue := issues[s.ID]
+				if err := s.Validate(); err != nil {
+					issue = usermessage.Format("配置不完整", err)
+				} else if loading && !s.LocalEndpoint() {
+					issue = "正在检查凭证…"
 				}
-				option(s.ID, s.DisplayName(), summary, err == nil, func() { v.editOCR(s) })
+				if issue != "" {
+					summary = issue + " · " + summary
+				}
+				option(s.ID, s.DisplayName(), summary, issue == "", func() { v.editOCR(s) })
 			}
 		})
 	})
@@ -395,7 +424,7 @@ func (v *View) renderOCRDeletion(c *ui.Context, p settingsPalette, s config.OCRS
 	cancel := func() { v.confirmOCRDeletion(editor, false) }
 	shared.ConfirmDialog(c.Key("ocr-delete"), &open, shared.ConfirmDialogOptions{
 		Title:        "删除「" + s.DisplayName() + "」？",
-		Message:      "将删除此服务和系统密钥环中的凭证。如正在使用，将切回本机识别。",
+		Message:      "将删除此服务及其在系统密钥环中的凭证，若正在使用该服务，将切回本机识别。",
 		CancelLabel:  "取消",
 		ConfirmLabel: "确认删除",
 		Colors:       shared.ConfirmDialogColors{Dark: p.dark, Panel: p.panel, Border: p.border, Text: p.fg, Muted: p.muted},
@@ -440,6 +469,17 @@ func (v *View) writeOCR(editor *ocrEditor, remove bool) {
 			return err
 		}
 		if err == nil {
+			// A successful save has already checked this account's credentials.
+			// Publish a new map because the current frame may still read the old one.
+			if v.ocrIssues == nil {
+				// The first check had not returned yet; reread every account
+				// instead of leaving the page in its loading state.
+				v.refreshOCRCredentialsLocked()
+			} else {
+				issues := maps.Clone(v.ocrIssues)
+				delete(issues, edit.Service.ID)
+				v.ocrIssues = issues
+			}
 			v.closeOCREditorLocked()
 		} else {
 			editor.result = usermessage.Format(action, err)

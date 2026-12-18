@@ -125,14 +125,23 @@ func (s ConfigSvc) SaveService(name string, changes settings.ServiceChanges) (se
 		}
 	}
 	allowed := keys.ForServices(name)
+	var added, removed bool
 	for key := range changes.Credentials {
 		if !slices.Contains(allowed, key) {
 			return settings.ServiceSaveResult{}, errors.New("该服务不支持此凭证")
 		}
-		if changes.Credentials[key] == "" && item.Enabled &&
-			translate.RequiresCredential(next, name, key) {
-			item.Enabled = false
+		if translate.RequiresCredential(next, name, key) {
+			if changes.Credentials[key] == "" {
+				item.Enabled = false
+				removed = true
+			} else {
+				added = true
+			}
 		}
+	}
+
+	if added || removed {
+		item.HasAccount = added
 	}
 
 	disabled := before.Enabled && !item.Enabled
@@ -185,6 +194,8 @@ func (a *application) commitService(next config.Settings, saveOptions bool, cred
 	})
 }
 
+var errCredentialRollback = errors.New("credential rollback incomplete")
+
 // The caller holds configWriteMu and supplies the snapshot used to approve
 // the changes, so rollback uses the same credential values.
 func (a *application) writeCredentials(original keys.Snapshot, credentials map[string]string, persist func() error) error {
@@ -192,7 +203,7 @@ func (a *application) writeCredentials(original keys.Snapshot, credentials map[s
 	rollback := func(err error) error {
 		for _, key := range slices.Backward(written) {
 			if restoreErr := a.keys.Set(key, original.Get(key)); restoreErr != nil {
-				err = usermessage.Explain(errors.Join(err, fmt.Errorf("restore previous credential: %w", restoreErr)), "部分凭证未能恢复，请检查服务配置后重试")
+				err = usermessage.Explain(errors.Join(errCredentialRollback, err, fmt.Errorf("restore previous credential: %w", restoreErr)), "部分凭证未能恢复，请检查服务配置后重试")
 			}
 		}
 		return err

@@ -46,6 +46,7 @@ type Actions struct {
 	SaveService            func(name string, changes ServiceChanges) (ServiceSaveResult, error)
 	DeleteService          func(name string) error
 	TestService            func(ctx context.Context, name string) string
+	OCRCredentialIssues    func() map[string]string
 	SaveOCR                func(OCREdit) error
 	DeleteOCR              func(string) error
 	TestOCR                func(context.Context, OCREdit) error
@@ -59,10 +60,11 @@ type Actions struct {
 	MDictBooks             func() []mdict.Book
 	ImportMDict            func(context.Context, string) error
 	RemoveMDict            func(string) error
-	ExportBackup           func(context.Context, string) (bool, error)
+	ExportBackup           func(context.Context, config.BackupSelection, string) (string, error)
+	UndoBackup             func(context.Context, *config.BackupFile) (string, error)
 	PreviousBackup         func(context.Context) (*config.BackupFile, error)
 	OpenBackup             func(context.Context) (*config.BackupFile, error)
-	RestoreBackup          func(context.Context, *config.BackupFile, string) (string, error)
+	RestoreBackup          func(context.Context, config.BackupData, config.BackupSelection) (string, error)
 }
 
 // ServiceChanges contains only edited fields. Nil options are unchanged,
@@ -149,6 +151,7 @@ type View struct {
 	mdictCancel              context.CancelFunc
 	mdictError               string
 	ocrEditor                *ocrEditor
+	ocrIssues                map[string]string
 	backupForm               *backupForm
 	previousBackupLabel      string
 	backupCancel             context.CancelFunc
@@ -202,6 +205,9 @@ func NewView(initialTab Tab, cfg config.Settings, actions Actions) *View {
 	}
 	for _, item := range settingsHotkeys {
 		v.hotkeyRecorders[item.id] = &ui.Handle{}
+	}
+	if initialTab == TabOCR {
+		v.refreshOCRCredentialsLocked()
 	}
 	go v.runTaskLoop()
 	if initialTab == TabServices {
@@ -268,6 +274,8 @@ func (v *View) SetActiveTab(tab Tab) {
 	}
 	if tab != TabOCR {
 		v.closeOCREditorLocked()
+	} else {
+		v.refreshOCRCredentialsLocked()
 	}
 	v.activeTab = tab
 	loadCredentials := tab == TabServices && !v.credentialsLoaded
@@ -545,6 +553,7 @@ func (v *View) DetachWindow() {
 	v.mu.Lock()
 	v.windowGeneration++
 	v.windowAttached = false
+	v.ocrIssues = nil
 	v.editingGlobal = false
 	v.cancelBackupLocked()
 	v.closeOCREditorLocked()
@@ -751,6 +760,9 @@ func (v *View) needsServiceSetupLocked(name string) bool {
 		return v.magpie.gateway.Port == 0 && !services.IsEnabled(name) &&
 			services.MagpieOptions() == (config.MagpieOptions{}) && services.PromptFor(name) == (config.PromptSettings{})
 	}
+	if item := services.Find(name); item != nil && item.HasAccount {
+		return false
+	}
 	if config.IsOpenAICompatibleID(name) {
 		configured := services.HasCustomOpenAIOptions() || services.PromptFor("openai") != (config.PromptSettings{}) || services.IsEnabled("openai")
 		if name != "openai" || configured {
@@ -858,7 +870,8 @@ func (v *View) canDeleteServiceLocked(name string) bool {
 		return true
 	}
 	fields := credentialFieldsFor(name)
-	return len(fields) > 0 && (slices.Contains(v.credentials.Configured, name) || v.hasStoredCredentialLocked(fields))
+	item := v.settings.Services.Find(name)
+	return len(fields) > 0 && ((item != nil && item.HasAccount) || slices.Contains(v.credentials.Configured, name) || v.hasStoredCredentialLocked(fields))
 }
 
 func (v *View) hasStoredCredentialLocked(fields []serviceCredentialField) bool {

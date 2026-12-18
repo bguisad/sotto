@@ -27,6 +27,9 @@ const openAICompatiblePrefix = "openai-"
 type ServiceSettings []Service
 
 type Service struct {
+	// Keep configured accounts distinguishable from unused built-in templates
+	// when a settings-only backup moves to a machine without the key.
+	HasAccount     bool           `json:"hasAccount,omitzero"`
 	ID             string         `json:"id"`
 	Provider       string         `json:"provider"`
 	Enabled        bool           `json:"enabled"`
@@ -456,6 +459,10 @@ func defaultService(id string) Service {
 	return item
 }
 
+// An untouched built-in account is present in settings.json even before
+// the user adds it. It should not become a missing-key repair task.
+func (s Service) Unconfigured() bool { return s == defaultService(s.ID) }
+
 // Default returns the settings a fresh install starts with.
 func Default() Settings {
 	services := make(ServiceSettings, 0, len(builtinServiceOrder))
@@ -573,11 +580,25 @@ func stageFile(dir, pattern string, data []byte) (string, error) {
 
 // Normalize fills defaults and appends newly available built-in services.
 func Normalize(s Settings) Settings {
+	s.normalizeFields()
+	s.addMissingBuiltins()
+	return s
+}
+
+func (s *Settings) addMissingBuiltins() {
+	for _, id := range builtinServiceOrder {
+		if s.Services.Find(id) == nil {
+			s.Services = append(s.Services, defaultService(id))
+		}
+	}
+}
+
+// Portable backups must not invent service rows while normalizing options.
+func (s *Settings) normalizeFields() {
 	s.SchemaVersion = schemaVersion
 	if item, ok := s.OCR.Find(s.OCR.Engine); !ok || item.Validate() != nil {
 		s.OCR.Engine = ocrEngineFor(runtime.GOOS, s.OCR.Engine)
 	}
-	s.Appearance.BodyFontSize = NormalizeBodyFontSize(s.Appearance.BodyFontSize)
 	switch s.History.RetentionDays {
 	case 0, 7, 14, 30:
 	default:
@@ -598,11 +619,11 @@ func Normalize(s Settings) Settings {
 		}
 		item.Prompt.normalize()
 	}
-	for _, id := range builtinServiceOrder {
-		if s.Services.Find(id) == nil {
-			s.Services = append(s.Services, defaultService(id))
-		}
-	}
+	s.normalizePreferences()
+}
+
+func (s *Settings) normalizePreferences() {
+	s.Appearance.BodyFontSize = NormalizeBodyFontSize(s.Appearance.BodyFontSize)
 	t := &s.Translation
 	t.Instructions = strings.TrimSpace(t.Instructions)
 	if t.DisplayMode != ModeMinimal {
@@ -621,7 +642,6 @@ func Normalize(s Settings) Settings {
 	if t.CopyFormats == nil {
 		t.CopyFormats = slices.Clone(naming.Styles)
 	}
-	return s
 }
 
 func defaultHotkeys(goos string) HotkeySettings {
@@ -666,6 +686,24 @@ func (s Service) OpenAIEndpoint() (*url.URL, error) {
 		return nil, usermessage.New("服务地址格式有误，请检查服务设置")
 	}
 	return u, nil
+}
+
+// OpenAIChatEndpoint resolves the final chat request URL; restore compares
+// it to describe endpoint changes in conflict prompts.
+func (s Service) OpenAIChatEndpoint() (*url.URL, error) {
+	endpoint, err := s.OpenAIEndpoint()
+	if err != nil {
+		return nil, err
+	}
+	// Keep custom proxy paths verbatim, including escaped and repeated slashes.
+	const completionsPath = "/chat/completions"
+	escapedPath, trailingSlash := strings.CutSuffix(endpoint.EscapedPath(), "/")
+	if trailingSlash {
+		endpoint.Path = strings.TrimSuffix(endpoint.Path, "/")
+	}
+	endpoint.Path += completionsPath
+	endpoint.RawPath = escapedPath + completionsPath
+	return endpoint, nil
 }
 
 func NewOpenAICompatibleService(id string) Service {

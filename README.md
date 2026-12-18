@@ -42,8 +42,9 @@
 ### 3. 原生轻量，隐私从不妥协
 - 纯 Go 原生界面：全栈 `CGO_ENABLED=0` 构建，无需捆绑浏览器运行时，仅在查看导入的 MDict 词条时按需调用系统 WebView（Windows 为 WebView2）；macOS 无 Dock 图标、菜单栏常驻，译文浮窗默认不抢占当前窗口焦点，失焦即收。
 - 无感划词，守护剪贴板：优先通过系统无障碍接口（Windows UIA / macOS AX）直接读取选中文本，尽最大可能保持原剪贴板内容完整；也可开启「划词时保护剪贴板」，在无法完整备份时跳过模拟复制。
-- 截图 OCR 默认在本机运行。Windows 默认使用内置的 PP-OCR，启动失败时自动使用 Windows OCR，也可在「设置 → 文字识别」中直接选择 Windows OCR。macOS 默认使用 Apple Vision。
-- 可在「设置 → 文字识别」中添加 OpenAI 兼容视觉模型、百度 OCR、腾讯云 OCR 或火山引擎 OCR，凭证与翻译服务分开保存。测试仅发送内置示例图。选择在线服务后，截图识字和截图翻译会把框选图片发送给所选服务，可能产生费用。恢复备份后需重新启用在线识别。
+- 截图 OCR 默认在本机运行，macOS 使用 Apple Vision，Windows 使用内置的 PP-OCR。若 PP-OCR 启动失败，会自动切换到 Windows OCR，也可在「设置 → 文字识别」中直接选择 Windows OCR。
+- 可在「设置 → 文字识别」中添加 OpenAI 兼容视觉模型、百度 OCR、腾讯云 OCR 或火山引擎 OCR，凭证与翻译服务分开保存。
+- 测试在线识别服务时仅发送内置示例图。启用后，截图识字和截图翻译会将框选的图片发送给该服务，可能产生费用。
 - 内置离线英汉词典可秒查单英文词的音标与释义，也支持在「设置 → 翻译服务 → 词典」导入本地 MDX/MDD 词典，离线展示原版排版与配套音频。
 - 零遥测与系统级密钥托管：无任何埋点上报，所有 API 密钥均加密存储在 Windows 凭据管理器或 macOS 钥匙串中。
 
@@ -97,17 +98,19 @@
 ### SnipDo / PopClip 划词翻译
 
 1. 从 [发布页](https://github.com/doyuli/sotto/releases/latest) 下载 SnipDo（Windows）的 `Sotto.pbar` 或 PopClip（macOS）的 `Sotto.popclipextz`，双击安装并启用。
-2. 选中文字，点击工具栏中的 **Sotto**。Sotto 会自动启动，按当前设置显示气泡或简约浮窗。扩展不支持替换原文。
+2. 选中文字，点击工具栏中的 **Sotto**，应用会自动启动并按当前设置显示气泡或简约浮窗。扩展不支持替换原文。
 
 若按钮重叠，可在「设置 → 翻译行为」中关闭「划词后显示翻译按钮」。
 
 ## 设置备份与恢复
 
-在「设置 → 通用 → 设置备份」中点击「备份设置」，换机时选择「从备份恢复」，打开保存的 `.sotto-backup` 文件即可。备份包含偏好、快捷键、翻译服务和文字识别服务配置，不含翻译历史和本地词典。
+在「设置 → 通用 → 设置备份」中，可选择要备份或恢复的应用偏好、翻译服务和文字识别设置。
 
-- 在 Windows 和 macOS 之间迁移时，默认勾选「保留本机快捷键」，如需使用备份中的快捷键，可取消勾选。
-- **服务凭证**默认不导出，若要一并迁移 API 密钥等凭证，请开启「包含服务凭证」并设置备份密码。恢复时若与本机凭证冲突，可选择保留或覆盖。
-- 恢复前，Sotto 会自动备份当前设置，如需回退，可在同一页面点击「恢复此备份」。自动备份不含服务凭证，无法找回被覆盖的密钥。
+备份默认不含服务凭证，勾选「包含服务凭证」后需设置密码加密整个文件，请妥善保管密码。
+
+恢复时，应用偏好以备份为准，服务按 ID 合并，优先保留配置完整的一方。遇到冲突时，可选择保留本机服务或一并覆盖服务配置和凭证。
+
+Sotto 仅在本机保留最近一次恢复前的加密备份，选择「还原自动备份」会一并还原应用偏好、翻译服务、文字识别设置及相关凭证，覆盖此后的更改。
 
 ## 下载与安装
 
@@ -122,7 +125,7 @@
 <details>
 <summary>macOS 首次启动指引（权限与安全性放行）</summary>
 
-1. 安全性放行：当前 macOS 安装包采用 ad-hoc 签名。拖入 `Applications` 首次打开若被拦截，请前往「系统设置 → 隐私与安全性」点击“仍要打开”（详见 [Apple 官方说明](https://support.apple.com/zh-cn/102445)）。
+1. 安全性放行：当前 macOS 安装包采用 ad-hoc 签名，若拖入 `Applications` 后首次打开时被拦截，请前往「系统设置 → 隐私与安全性」点击“仍要打开”（详见 [Apple 官方说明](https://support.apple.com/zh-cn/102445)）。
 2. 系统权限：划词翻译需要「辅助功能 (Accessibility)」权限；截图 OCR 需要「屏幕录制 (Screen Recording)」权限。
 
 </details>
@@ -149,7 +152,7 @@ bun run build:extensions  # 打包两个划词扩展到 build/extensions（需�
 
 - 单独构建 Windows 单架构可使用 `bun run build:win:x64` 或 `bun run build:win:arm64`（附加 `-skip-installer` 可跳过安装包生成）；macOS 本地验证可用 `bun run build:mac -skip-dmg -skip-notarize`。
 - 平台原生探针与桌面端到端验收请参阅 [e2e/README.md](e2e/README.md)。
-- 其他工具可用 `--translate-stdin` 调用 Sotto。写入 UTF-8 文本（最多 18,000 个字符）后关闭标准输入，无需等待进程退出。
+- 其他工具可用 `--translate-stdin` 调用 Sotto，写入 UTF-8 文本（最多 18,000 个字符）后关闭标准输入，无需等待进程退出。
 
 </details>
 
@@ -165,4 +168,4 @@ bun run build:extensions  # 打包两个划词扩展到 build/extensions（需�
 
 ## 开源许可
 
-GPL-3.0-only。详见 [LICENSE](LICENSE)。
+GPL-3.0-only，详见 [LICENSE](LICENSE)。

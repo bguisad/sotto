@@ -65,7 +65,7 @@ func TestOCRCredentialTransaction(t *testing.T) {
 }
 
 func TestOCRBackupEndpoint(t *testing.T) {
-	// A restored endpoint must not inherit a saved key or activate an upload.
+	// A different URL must not inherit the old key, but its own approved key restores activation.
 	a, k := ocrApp(t)
 	s := config.NewOCRService(config.OCROpenAI)
 	s.Name, s.Model = "Example", "model"
@@ -86,26 +86,67 @@ func TestOCRBackupEndpoint(t *testing.T) {
 	if err := a.saveOCR(edit); err == nil {
 		t.Fatal("changed endpoint without reentering key")
 	}
-	if !slices.Contains(keys.BackupNames(next), key) {
+	if keys.BackupKeysFor(next, config.BackupAll)[key] != config.BackupOCR {
 		t.Fatal("missing backup key")
 	}
-	if _, err := a.commitSettingsBackup(t.Context(), next, nil, backupChoices{}); err != nil {
+	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, nil), config.BackupSelection{Sections: config.BackupAll}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if a.cfg.OCR.Engine == s.ID || a.cfg.OCR.Services[0] != s {
-		t.Fatal("unsafe plain restore")
+	if a.cfg.OCR.Engine != s.ID || len(a.cfg.OCR.Services) != 1 || a.cfg.OCR.Services[0] != s || k.values[key] != "local-key" {
+		t.Fatal("incomplete backup changed a complete local service")
 	}
 	incoming := map[string]string{key: "new-key"}
-	_, err := a.commitSettingsBackup(t.Context(), next, incoming, backupChoices{})
-	var conflicts backupCredentialConflicts
-	if !errors.As(err, &conflicts) || !slices.Equal(conflicts, []string{s.ID}) {
+	_, err := a.commitSettingsBackup(t.Context(), fullBackup(next, incoming), config.BackupSelection{Sections: config.BackupAll}, nil)
+	var conflicts serviceConflicts
+	if !errors.As(err, &conflicts) || !slices.Equal(conflicts.ids, []string{s.ID}) {
 		t.Fatalf("expected OCR key conflict, got %v", err)
 	}
-	if _, err := a.commitSettingsBackup(t.Context(), next, incoming, backupChoices{replace: map[string]bool{s.ID: true}}); err != nil {
+	conflicts.replace = true
+	if _, err := a.commitSettingsBackup(t.Context(), fullBackup(next, incoming), config.BackupSelection{Sections: config.BackupAll}, &conflicts); err != nil {
 		t.Fatal(err)
 	}
-	if a.cfg.OCR.Engine == s.ID || a.cfg.OCR.Services[0] != edit.Service || k.values[key] != "new-key" {
+	if a.cfg.OCR.Engine != s.ID || a.cfg.OCR.Services[0] != edit.Service || k.values[key] != "new-key" {
 		t.Fatal("approved backup did not restore endpoint with key")
+	}
+	if len(a.cfg.OCR.Services) != 1 {
+		t.Fatal("duplicated service")
+	}
+}
+
+func TestRestoreSelectedOCR(t *testing.T) {
+	// Restoring always reset the engine, even with complete credentials.
+	a, k := ocrApp(t)
+	s := config.NewOCRService(config.OCRBaidu)
+	names := keys.ForOCR(s)
+	local := a.cfg.OCR.Engine
+	cfg := config.Default()
+	cfg.OCR = config.OCRSettings{Engine: s.ID, Services: []config.OCRService{s}}
+	data := fullBackup(cfg, map[string]string{names[0]: "secret", names[1]: "account"})
+	choice := config.BackupSelection{Sections: config.BackupOCR}
+	restore := func(data config.BackupData, want string) {
+		t.Helper()
+		if _, err := a.restoreSettingsBackup(t.Context(), data, choice); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := config.Load(a.cfgPath)
+		if err != nil || saved.OCR.Engine != want || a.settings().OCR.Engine != want {
+			t.Fatalf("engine on disk %q, in memory %q, want %q: %v", saved.OCR.Engine, a.settings().OCR.Engine, want, err)
+		}
+	}
+	k.values[names[0]] = "incomplete"
+	restore(fullBackup(cfg, nil), local)
+	delete(k.values, names[0])
+
+	restore(data, s.ID)
+
+	restore(fullBackup(config.Default(), nil), local)
+	file, err := a.previousBackup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := len(k.writes)
+	if _, err := a.undoSettingsBackup(t.Context(), file); err != nil || a.settings().OCR.Engine != s.ID || len(k.writes) != writes {
+		t.Fatal("undo changed matching credentials or lost the original engine", err)
 	}
 }
 
@@ -133,5 +174,26 @@ func TestOCRChangeEndpoint(t *testing.T) {
 	}
 	if a.cfg.OCR.Engine == s.ID || k.values[keys.ForOCR(s)[0]] != "" {
 		t.Fatal("local gateway inherited remote activation or credentials")
+	}
+}
+
+func TestOCRCredentialIssues(t *testing.T) {
+	// Missing credentials after restore and transient keyring errors are distinct.
+	a, store := ocrApp(t)
+	cloud := config.NewOCRService(config.OCRBaidu)
+	local := config.NewOCRService(config.OCROpenAI)
+	local.BaseURL, local.Model = "http://localhost:8787/v1", "vision"
+	other := config.NewOCRService(config.OCRTencent)
+	a.cfg.OCR.Services = []config.OCRService{cloud, local, other}
+	names := keys.ForOCR(cloud)
+	store.values[names[0]] = "secret"
+	store.failRead = keys.ForOCR(other)[0]
+	issues := a.ocrCredentialIssues()
+	if len(issues) != 2 || !strings.Contains(issues[cloud.ID], "待配置") || !strings.Contains(issues[other.ID], "无法读取") {
+		t.Fatalf("unexpected credential status: %v", issues)
+	}
+	store.values[names[1]] = "account"
+	if a.ocrCredentialIssues()[cloud.ID] != "" {
+		t.Fatal("complete service still pending")
 	}
 }

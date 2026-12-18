@@ -880,6 +880,7 @@ func (a *application) settingsController() *settings.View {
 		SaveOpenAtLogin:        a.setOpenAtLogin,
 		Credentials:            svc.Credentials,
 		SaveService:            svc.SaveService,
+		OCRCredentialIssues:    a.ocrCredentialIssues,
 		SaveOCR:                a.saveOCR,
 		DeleteOCR:              a.deleteOCR,
 		TestOCR:                a.testOCR,
@@ -894,6 +895,7 @@ func (a *application) settingsController() *settings.View {
 		ExportBackup:           a.exportSettingsBackup,
 		OpenBackup:             a.openSettingsBackup,
 		PreviousBackup:         a.previousBackup,
+		UndoBackup:             a.undoSettingsBackup,
 		RestoreBackup:          a.restoreSettingsBackup,
 		Invalidate: func() {
 			a.mu.Lock()
