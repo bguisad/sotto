@@ -26,7 +26,7 @@ func TestOCRCredentialTransaction(t *testing.T) {
 	original := a.cfg.OCR.Engine
 	s := config.NewOCRService(config.OCRBaidu)
 	names := keys.ForOCR(s)
-	edit := settings.OCREdit{Service: s, Access: "example-account", Secret: "example-secret"}
+	edit := settings.OCREdit{Service: s, Credentials: map[string]string{config.OCRAccess: "example-account", config.OCRSecret: "example-secret"}}
 	k.fail = names[0]
 	if err := a.saveOCR(edit); err == nil || len(k.values) != 1 || len(a.cfg.OCR.Services) != 0 {
 		t.Fatal("partial keyring writes survived")
@@ -39,7 +39,7 @@ func TestOCRCredentialTransaction(t *testing.T) {
 	if err != nil || strings.Contains(string(data), "example-") || a.cfg.OCR.Engine != original {
 		t.Fatal("credentials persisted or online implicitly enabled")
 	}
-	if k.values[names[0]] != edit.Secret || k.values[names[1]] != edit.Access || k.values[keys.BaiduKey] != "translation-only" {
+	if k.values[names[0]] != edit.Credentials[config.OCRSecret] || k.values[names[1]] != edit.Credentials[config.OCRAccess] || k.values[keys.BaiduKey] != "translation-only" {
 		t.Fatal("OCR credentials mixed with translation")
 	}
 	next := a.settings().Clone()
@@ -64,13 +64,36 @@ func TestOCRCredentialTransaction(t *testing.T) {
 	}
 }
 
+func TestSavePendingOCRRequiresCredentials(t *testing.T) {
+	// A UI mock accepted a model edit that left a restored cloud account unusable.
+	a, store := ocrApp(t)
+	s := config.NewOCRService(config.OCROpenAI)
+	s.Name, s.Model = "Work", "original"
+	a.cfg.OCR.Services = []config.OCRService{s}
+	edit := settings.OCREdit{Service: s}
+	edit.Service.Model = "updated"
+	if err := a.saveOCR(edit); err == nil {
+		t.Fatal("saved a cloud model change without the required key")
+	}
+	if a.cfg.OCR.Services[0] != s || len(store.writes) != 0 {
+		t.Fatal("failed save changed the account or credentials")
+	}
+	edit.Credentials = map[string]string{config.OCRSecret: "sample-key"}
+	if err := a.saveOCR(edit); err != nil {
+		t.Fatal(err)
+	}
+	if a.cfg.OCR.Services[0] != edit.Service || store.values[s.CredentialName(config.OCRSecret)] != "sample-key" || a.cfg.OCR.Engine == s.ID {
+		t.Fatal("repair must save the model and key without activating the account")
+	}
+}
+
 func TestOCRBackupEndpoint(t *testing.T) {
 	// A different URL must not inherit the old key, but its own approved key restores activation.
 	a, k := ocrApp(t)
 	s := config.NewOCRService(config.OCROpenAI)
 	s.Name, s.Model = "Example", "model"
 	key := keys.ForOCR(s)[0]
-	if err := a.saveOCR(settings.OCREdit{Service: s, Secret: "local-key"}); err != nil {
+	if err := a.saveOCR(settings.OCREdit{Service: s, Credentials: map[string]string{config.OCRSecret: "local-key"}}); err != nil {
 		t.Fatal(err)
 	}
 	next := a.settings().Clone()
@@ -155,7 +178,7 @@ func TestOCRChangeEndpoint(t *testing.T) {
 	a, k := ocrApp(t)
 	s := config.NewOCRService(config.OCROpenAI)
 	s.Name, s.Model, s.BaseURL = "Vision", "vl", "https://example.org/v1/"
-	if err := a.saveOCR(settings.OCREdit{Service: s, Secret: "example"}); err != nil {
+	if err := a.saveOCR(settings.OCREdit{Service: s, Credentials: map[string]string{config.OCRSecret: "example"}}); err != nil {
 		t.Fatal(err)
 	}
 	next := a.settings().Clone()

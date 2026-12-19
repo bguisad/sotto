@@ -19,7 +19,7 @@ import (
 
 	"sotto/internal/config"
 	"sotto/internal/keys"
-	"sotto/internal/translate"
+	"sotto/internal/service"
 	"sotto/internal/ui/shared"
 )
 
@@ -2150,8 +2150,8 @@ func TestAzureRegionOptionalInCatalogAndForm(t *testing.T) {
 		t.Error("catalog should only require the Azure subscription key")
 	}
 	settingsClick(t, tt, "配置微软翻译")
-	assertServiceFieldOptional(t, tt, "编辑区域", !translate.RequiresCredential(cfg, "azure", keys.AzureRegion))
-	assertServiceFieldOptional(t, tt, "编辑订阅密钥", !translate.RequiresCredential(cfg, "azure", keys.AzureKey))
+	assertServiceFieldOptional(t, tt, "编辑区域", true)
+	assertServiceFieldOptional(t, tt, "编辑订阅密钥", false)
 }
 
 func TestSettingsCredentialRemovalRemovesServiceFromLeftList(t *testing.T) {
@@ -2702,7 +2702,7 @@ func TestSettingsServicesRepeatAddEditReorderAndDeleteOpenAICompatible(t *testin
 	remaining := current.Services.OpenAICompatibleIDs()
 	remainingName := ""
 	if len(remaining) == 1 {
-		remainingName = current.Services.OpenAIName(remaining[0])
+		remainingName = current.Services.Find(remaining[0]).DisplayName()
 	}
 	mu.Unlock()
 	if len(remaining) != 1 || remainingName != "DeepSeek" {
@@ -3135,7 +3135,7 @@ func TestPromptModeDraftsAndVariables(t *testing.T) {
 	drainSettingsTasks(v)
 	tt.Frame()
 	want.Mode = config.Custom
-	want.Custom = translate.BuiltinTemplate(config.Summarize)
+	want.Custom = service.BuiltinTemplate(config.Summarize)
 	if got := cfg.Services.Find("openai").Prompt; got != want {
 		t.Fatalf("saved template %+v, want %+v", got, want)
 	}
@@ -3440,5 +3440,32 @@ func TestSettingsDeepLCustomBaseURLAndAddDeepLX(t *testing.T) {
 
 	if len(saved) != 1 || saved[0].svc != "deeplx" || saved[0].changes.BaseURL == nil || *saved[0].changes.BaseURL != "http://127.0.0.1:1188" {
 		t.Fatalf("saved = %+v", saved)
+	}
+}
+
+func TestSettingsCanDisableIncompleteRelay(t *testing.T) {
+	// An invalid endpoint hid the switch while automatic dispatch stayed enabled.
+	cfg := config.Default()
+	relay := config.NewOpenAICompatibleService("openai-work")
+	relay.Name, relay.Enabled = "Relay", true
+	cfg.Services = append(cfg.Services.WithEnabled(), relay)
+	v := NewView(TabServices, cfg, Actions{
+		GetSettings:  func() config.Settings { return cfg },
+		SaveSettings: func(next config.Settings) error { cfg = next; return nil },
+		Credentials: func(string) (CredentialStatus, error) {
+			return CredentialStatus{Stored: []string{keys.OpenAIKeyFor(relay.ID)}}, nil
+		},
+	})
+	defer v.Dispose()
+	waitSettingsIdle(t, v)
+	tt := ui.NewTester(v.Render, 980, 700)
+	settingsClick(t, tt, "启用Relay")
+	waitSettingsIdle(t, v)
+	tt.Frame()
+	if cfg.Services.IsEnabled(relay.ID) || !tt.HasText("请填写自定义服务的 Base URL") {
+		t.Fatal("could not disable the relay and identify its missing address")
+	}
+	if _, ok := tt.Find("启用Relay"); ok {
+		t.Fatal("offered to reactivate an incomplete connection")
 	}
 }
