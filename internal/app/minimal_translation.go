@@ -21,22 +21,22 @@ import (
 const minimalLoadingDelay = 300 * time.Millisecond
 
 type minimalJob struct {
+	ctx       context.Context
 	cancel    context.CancelFunc
 	workspace uint64
 	result    *overlay.Result
 }
 
-func (a *application) startMinimalJob(task *entryTask, bounds mygo.Rectangle, run func(context.Context, func(string)) translate.Result) bool {
-	ctx, ok := a.beginMinimalJob(task)
-	if !ok {
-		return false
-	}
+type minimalRunner func(context.Context, func(string)) translate.Result
+
+// The worker waits for the UI to retire the loading window before it can paste.
+func (a *application) runMinimalTask(ctx context.Context, task *entryTask, bounds mygo.Rectangle, run minimalRunner) string {
 	id := task.id
 	source := task.overlaySource(bounds)
-	job := a.minimalJobs[id]
-	go runMinimalJob(ctx, run, func(text string) {
+	progress := func(text string) {
 		mygo.RunOnMain(func() {
-			if a.minimalJobs[id] != job || !a.canPresentMinimalJob(job) {
+			job := a.minimalJobs[id]
+			if job == nil || job.ctx != ctx || !a.canPresentMinimalJob(job) {
 				return
 			}
 			if job.result == nil {
@@ -45,10 +45,17 @@ func (a *application) startMinimalJob(task *entryTask, bounds mygo.Rectangle, ru
 				job.result.Progress(text)
 			}
 		})
-	}, func(result translate.Result) {
+	}
+	complete := func(result translate.Result) bool {
+		accepted := false
 		mygo.RunOnMain(func() {
+			job := a.minimalJobs[id]
+			if job == nil || job.ctx != ctx {
+				return
+			}
+			accepted = a.finishMinimalJob(id)
 			switch {
-			case !a.finishMinimalJob(id) || result.Text == "" && result.Err == "":
+			case !accepted || result.Text == "" && result.Err == "":
 				if job.result != nil {
 					job.result.Close()
 				}
@@ -58,24 +65,36 @@ func (a *application) startMinimalJob(task *entryTask, bounds mygo.Rectangle, ru
 				a.overlays.Show(source, result.Text, result.Err)
 			}
 		})
-	})
-	return true
+		return accepted
+	}
+	return task.runMinimalJob(ctx, run, progress, complete)
 }
 
-func runMinimalJob(ctx context.Context, run func(context.Context, func(string)) translate.Result, progress func(string), complete func(translate.Result)) {
+// Only an accepted replacement returns text to the editor. The loading timer
+// covers translation, never the paste or its clipboard restoration grace period.
+func (t *entryTask) runMinimalJob(ctx context.Context, run minimalRunner, progress func(string), complete func(translate.Result) bool) string {
 	timer := time.AfterFunc(minimalLoadingDelay, func() {
 		if ctx.Err() == nil {
 			progress("")
 		}
 	})
+	replace := t.action == "translateReplace"
 	result := run(ctx, func(text string) {
-		timer.Stop()
-		if ctx.Err() == nil {
+		if !replace && ctx.Err() == nil {
+			timer.Stop()
 			progress(text)
 		}
 	})
 	timer.Stop()
-	complete(result)
+	if !replace {
+		complete(result)
+		return ""
+	}
+	// Interrupted streams can carry partial text. Show only the error.
+	if complete(translate.Result{Err: result.Err}) && result.Err == "" {
+		return result.Text
+	}
+	return ""
 }
 
 // Acquisition is exclusive. Once it hands off its input on the main thread,
@@ -90,8 +109,13 @@ func (a *application) beginMinimalJob(task *entryTask) (context.Context, bool) {
 	if a.minimalJobs == nil {
 		a.minimalJobs = make(map[int64]*minimalJob)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	a.minimalJobs[task.id] = &minimalJob{cancel: cancel, workspace: task.workspace}
+	parent := context.Background()
+	if task.action == "translateReplace" {
+		// A new entry must revoke a pending edit even with auto-hide off.
+		parent = task.Context()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	a.minimalJobs[task.id] = &minimalJob{ctx: ctx, cancel: cancel, workspace: task.workspace}
 	return ctx, true
 }
 
@@ -101,12 +125,12 @@ func (a *application) finishMinimalJob(id int64) bool {
 		return false
 	}
 	delete(a.minimalJobs, id)
-	job.cancel()
+	defer job.cancel()
 	return a.canPresentMinimalJob(job)
 }
 
 func (a *application) canPresentMinimalJob(job *minimalJob) bool {
-	return job.workspace == platform.WorkspaceGeneration() && !a.isQuitting()
+	return job.ctx.Err() == nil && job.workspace == platform.WorkspaceGeneration() && !a.isQuitting()
 }
 
 func (a *application) stopMinimalJobs() {
@@ -137,7 +161,12 @@ func (a *application) showMinimalEntryError(task *entryTask, bounds mygo.Rectang
 }
 
 func (t *entryTask) overlaySource(bounds mygo.Rectangle) overlay.Source {
-	return overlay.Source{EntryID: t.id, Bounds: bounds, Workspace: t.workspace}
+	source := overlay.Source{EntryID: t.id, Bounds: bounds, Workspace: t.workspace}
+	if t.action == "translateReplace" {
+		// Only failures leave a result visible after a replacement attempt.
+		source.DismissAfter = 2 * time.Second
+	}
+	return source
 }
 
 func (a *application) minimalScreenshot(ctx context.Context, shot *snip.Capture, progress func(string)) translate.Result {
@@ -152,6 +181,16 @@ func (a *application) minimalScreenshot(ctx context.Context, shot *snip.Capture,
 		return translate.Result{Err: status.Message}
 	}
 	return a.minimalTranslation(ctx, text, progress)
+}
+
+// The visual job has ended. The entry still owns the edit until the next shortcut.
+func (t *entryTask) applyTranslation(original, translated string, apply func(context.Context, string) error) error {
+	if translated == "" || !t.Valid() {
+		return nil
+	}
+	// Keep the original BOM, indentation and trailing line breaks.
+	body := strings.TrimSpace(strings.TrimPrefix(original, "\ufeff"))
+	return apply(t.Context(), strings.Replace(original, body, translated, 1))
 }
 
 func (a *application) minimalTranslation(ctx context.Context, text string, progress func(string)) translate.Result {

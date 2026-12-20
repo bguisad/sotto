@@ -19,6 +19,7 @@ import (
 
 	"sotto/internal/config"
 	"sotto/internal/keys"
+	"sotto/internal/selection"
 	"sotto/internal/translate"
 	"sotto/internal/ui/bubble"
 )
@@ -26,10 +27,11 @@ import (
 func TestMinimalJobLoadingOnlyWhileWaiting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// A quick translation must not leave a delayed placeholder behind.
+		var task entryTask
 		updates, complete := make(chan string, 2), make(chan translate.Result, 1)
 		show := func(text string) { updates <- text }
-		done := func(result translate.Result) { complete <- result }
-		runMinimalJob(t.Context(), func(context.Context, func(string)) translate.Result {
+		done := func(result translate.Result) bool { complete <- result; return true }
+		task.runMinimalJob(t.Context(), func(context.Context, func(string)) translate.Result {
 			return translate.Result{Text: "快速译文"}
 		}, show, done)
 		time.Sleep(minimalLoadingDelay)
@@ -40,7 +42,7 @@ func TestMinimalJobLoadingOnlyWhileWaiting(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		go runMinimalJob(ctx, func(ctx context.Context, _ func(string)) translate.Result {
+		go task.runMinimalJob(ctx, func(ctx context.Context, _ func(string)) translate.Result {
 			<-ctx.Done()
 			return translate.Result{}
 		}, show, done)
@@ -63,16 +65,17 @@ func TestMinimalJobLoadingOnlyWhileWaiting(t *testing.T) {
 
 func TestMinimalJobFirstChunkSkipsTheLoadingState(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		var task entryTask
 		updates := make(chan string, 2)
 		done := make(chan translate.Result, 1)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		go runMinimalJob(ctx, func(ctx context.Context, progress func(string)) translate.Result {
+		go task.runMinimalJob(ctx, func(ctx context.Context, progress func(string)) translate.Result {
 			progress("第一段")
 			<-ctx.Done()
 			progress("已经取消")
 			return translate.Result{}
-		}, func(text string) { updates <- text }, func(result translate.Result) { done <- result })
+		}, func(text string) { updates <- text }, func(result translate.Result) bool { done <- result; return true })
 		if got := <-updates; got != "第一段" {
 			t.Fatalf("first update = %q", got)
 		}
@@ -131,7 +134,7 @@ func TestMinimalJobsSurviveModeSwitch(t *testing.T) {
 
 func TestNewEntryDismissesAutoHidingMinimalResults(t *testing.T) {
 	// A slow selection used to surface after opening the panel or starting another translation.
-	for _, action := range []string{"panel", "selection", "ocr", "ocrText"} {
+	for _, action := range []string{"panel", "selection", "translateReplace", "ocr", "ocrText"} {
 		t.Run(action, func(t *testing.T) {
 			for _, autoHide := range []bool{true, false} {
 				a := &application{cfg: config.Settings{Translation: config.TranslationSettings{DisplayMode: config.ModeMinimal, Minimal: config.BubbleSettings{AutoHide: autoHide}}}}
@@ -150,6 +153,173 @@ func TestNewEntryDismissesAutoHidingMinimalResults(t *testing.T) {
 				if present := a.finishMinimalJob(task.ID()); present == autoHide {
 					t.Errorf("auto-hide=%t: previous translation accepted=%t", autoHide, present)
 				}
+			}
+		})
+	}
+}
+
+func TestTranslateReplaceOverlayLifetime(t *testing.T) {
+	// Replacement errors used to stay open indefinitely with auto-hide off.
+	for _, autoHide := range []bool{false, true} {
+		cfg := config.Default()
+		cfg.Translation.SetMinimal(true)
+		cfg.Translation.Minimal.AutoHide = autoHide
+		a := &application{cfg: cfg}
+		for action, want := range map[string]time.Duration{"translateReplace": 2 * time.Second, "selection": 0, "ocr": 0} {
+			task := a.beginEntry(action)
+			if got := task.overlaySource(task.source()).DismissAfter; got != want {
+				t.Errorf("%s with auto-hide=%t: dismiss after %v, want %v", action, autoHide, got, want)
+			}
+		}
+	}
+}
+
+func TestTranslateReplaceTarget(t *testing.T) {
+	// The normal shortcut can copy a line at a caret, and a button can
+	// carry a manual target into minimal mode. Neither authorizes an edit.
+	target := &selection.Replacement{}
+	for _, tc := range []struct {
+		action       string
+		via          string
+		target, want *selection.Replacement
+	}{
+		{"translateReplace", "clipboard", target, target},
+		{"translateReplace", "", target, nil},
+		{"translateReplace", "uia", target, target},
+		{"selection", "ax", target, nil},
+		{"translateReplace", "uia", nil, nil},
+		{"translateReplace", "ax", target, target},
+		{"translateReplace", "edit", target, target},
+		{"translateReplace", "msaa", target, target},
+	} {
+		task := entryTask{action: tc.action}
+		sel := selection.Selection{Text: "hello", Via: tc.via, Replacement: tc.target}
+		if got := task.automaticTarget(sel); got != tc.want {
+			t.Errorf("%s via %s: got target %p, want %p", tc.action, tc.via, got, tc.want)
+		}
+	}
+}
+
+func TestTranslateReplaceCanceledByNextEntry(t *testing.T) {
+	// Keeping previous results visible must never keep a pending edit alive.
+	for _, minimal := range []bool{false, true} {
+		cfg := config.Default()
+		cfg.Translation.SetMinimal(minimal)
+		cfg.Translation.Minimal.AutoHide = false
+		a := &application{cfg: cfg}
+		task := a.beginEntry("translateReplace")
+		ctx, ok := a.beginMinimalJob(task)
+		if !ok || ctx.Err() != nil {
+			t.Fatalf("could not start replacement in minimal=%t", minimal)
+		}
+		next := a.beginEntry("selection")
+		if ctx.Err() == nil || next.minimal != minimal {
+			t.Fatalf("stale edit or changed display mode: canceled=%t, minimal=%t", ctx.Err() != nil, next.minimal)
+		}
+		if a.finishMinimalJob(task.ID()) {
+			t.Fatal("canceled edit could still present a stale result")
+		}
+	}
+}
+
+func TestTranslateReplaceLoadingEndsBeforePaste(t *testing.T) {
+	// A fast translation used to show "translating" during the clipboard grace period.
+	for _, slow := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a := &application{}
+			task := a.beginEntry("translateReplace")
+			ctx, ok := a.beginMinimalJob(task)
+			if !ok {
+				t.Fatal("replacement rejected")
+			}
+			updates := make(chan string, 3)
+			run := func(_ context.Context, progress func(string)) translate.Result {
+				progress("你")
+				if slow {
+					time.Sleep(minimalLoadingDelay)
+					synctest.Wait()
+				}
+				return translate.Result{Text: "你好"}
+			}
+			translated := task.runMinimalJob(ctx, run, func(text string) { updates <- text }, func(result translate.Result) bool {
+				if result.Text != "" || result.Err != "" {
+					t.Fatalf("unexpected replacement overlay: %+v", result)
+				}
+				if slow && (len(updates) != 1 || <-updates != "") {
+					t.Fatal("slow translation should show only loading")
+				}
+				return a.finishMinimalJob(task.ID())
+			})
+			if translated != "你好" || ctx.Err() == nil || task.Context().Err() != nil {
+				t.Fatal("loading must finish while the edit is still valid")
+			}
+			wrote := false
+			err := task.applyTranslation("hello", translated, func(writeCtx context.Context, _ string) error {
+				wrote = true
+				time.Sleep(2 * minimalLoadingDelay)
+				synctest.Wait()
+				if len(updates) != 0 || writeCtx.Err() != nil {
+					t.Fatal("late loading, partial text or canceled paste")
+				}
+				a.beginEntry("selection")
+				if writeCtx.Err() == nil {
+					t.Fatal("new entry did not revoke the edit")
+				}
+				return nil
+			})
+			if err != nil || !wrote {
+				t.Fatalf("paste: wrote=%t err=%v", wrote, err)
+			}
+		})
+	}
+}
+
+func TestTranslateReplaceOnlyWritesCompleteText(t *testing.T) {
+	// An interrupted stream can leave a nonempty partial translation.
+	for _, tc := range []struct {
+		name        string
+		interrupted bool
+		dismissed   bool
+		applyErr    error
+	}{
+		{name: "complete"},
+		{name: "interrupted", interrupted: true},
+		{name: "dismissed before write", dismissed: true},
+		{name: "moved selection", applyErr: selection.ErrSourceChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, `data: {"choices":[{"delta":{"content":"你"}}]}`+"\n\n")
+				if !tc.interrupted {
+					io.WriteString(w, `data: {"choices":[{"delta":{"content":"好"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+				}
+			}))
+			defer server.Close()
+			cfg := config.Default()
+			cfg.Services = cfg.Services.WithEnabled("openai", "dictionary")
+			cfg.Services.Find("openai").BaseURL = server.URL
+			a := &application{cfg: cfg, keys: &serviceTestKeyring{values: map[string]string{keys.OpenAIKey: "test"}}}
+			task := a.beginEntry("translateReplace")
+			translated := task.runMinimalJob(task.Context(), func(ctx context.Context, progress func(string)) translate.Result {
+				return a.minimalTranslation(ctx, "hello", progress)
+			}, func(string) {}, func(result translate.Result) bool {
+				if result.Text != "" || (result.Err != "") != tc.interrupted {
+					t.Fatalf("unexpected overlay result: %+v", result)
+				}
+				return !tc.dismissed
+			})
+			var writes []string
+			err := task.applyTranslation("\ufeff\thello\r\n", translated, func(_ context.Context, text string) error {
+				writes = append(writes, text)
+				return tc.applyErr
+			})
+			var want []string
+			if !tc.interrupted && !tc.dismissed {
+				want = []string{"\ufeff\t你好\r\n"}
+			}
+			if !errors.Is(err, tc.applyErr) || !slices.Equal(writes, want) {
+				t.Fatalf("editor writes = %q, want %q, err=%v", writes, want, err)
 			}
 		})
 	}

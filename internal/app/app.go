@@ -352,10 +352,10 @@ func (a *application) startEntryWithSelection(action string, grab func(context.C
 		a.snip.Hide()
 		a.bubbles.HideTransient()
 		go a.bubbles.ShowTask(a.settings(), "input", "", nil, bubble.TaskStatus{}, task.Valid, nil)
-	case "selection":
+	case "selection", "translateReplace":
 		if grab == nil {
 			cfg := a.settings()
-			grab = selection.Prepare(cfg.Hotkeys.Selection, cfg.Selection.ProtectClipboard)
+			grab = selection.Prepare(cfg.Hotkeys.Get(action), cfg.Selection.ProtectClipboard)
 		}
 		a.snip.Hide()
 		a.bubbles.HideTransient()
@@ -372,8 +372,12 @@ func (a *application) beginEntry(action string) *entryTask {
 	if cfg.Translation.Minimal.AutoHide {
 		a.stopMinimalJobs()
 	}
-	task := a.entry.begin(action != "panel" && action != bubble.TriggerOCRText && cfg.Translation.IsMinimal())
-	task.ocrText = action == bubble.TriggerOCRText
+	minimal := cfg.Translation.IsMinimal() && action != "panel" && action != bubble.TriggerOCRText
+	task := a.entry.begin(minimal || action == "translateReplace")
+	task.action = action
+	if action == "translateReplace" {
+		task.ctx = selection.WithAutomaticReplacement(task.ctx)
+	}
 	task.ocr = cfg.OCR
 	return task
 }
@@ -391,12 +395,12 @@ func selectionText(text string) string {
 
 func (a *application) grabSelection(task *entryTask, grab func(context.Context) (selection.Selection, error)) {
 	ctx, cancel := context.WithTimeout(task.Context(), selectionReadTimeout)
-	defer cancel()
 	if !task.minimal {
 		ctx = selection.WithReplacement(ctx)
 	}
 	started := time.Now()
 	sel, err := grab(selection.WithEntry(ctx, task.ID()))
+	cancel()
 	defer func() { sel.Replacement.Close() }()
 	valid := task.Valid()
 	elapsed := time.Since(started).Round(time.Millisecond)
@@ -415,12 +419,31 @@ func (a *application) grabSelection(task *entryTask, grab func(context.Context) 
 	if task.minimal {
 		if text == "" {
 			a.showMinimalEntryError(task, source, status.Message)
-		} else {
-			mygo.RunOnMain(func() {
-				a.startMinimalJob(task, source, func(ctx context.Context, progress func(string)) translate.Result {
-					return a.minimalTranslation(ctx, text, progress)
-				})
-			})
+			return
+		}
+		target := task.automaticTarget(sel)
+		if task.action == "translateReplace" && target == nil {
+			a.showMinimalEntryError(task, source, "当前位置无法替换选中文字")
+			return
+		}
+		// A button can carry a manual target into minimal mode after a settings change.
+		if target == nil && sel.Replacement != nil {
+			sel.Replacement.Close()
+			sel.Replacement = nil
+		}
+		var jobCtx context.Context
+		mygo.RunOnMain(func() { jobCtx, _ = a.beginMinimalJob(task) })
+		if jobCtx == nil {
+			return
+		}
+		translated := a.runMinimalTask(jobCtx, task, source, func(ctx context.Context, progress func(string)) translate.Result {
+			return a.minimalTranslation(ctx, text, progress)
+		})
+		if target != nil {
+			if err := task.applyTranslation(sel.Text, translated, target.Apply); err != nil && task.Valid() {
+				log.Printf("replace selection: %v", err)
+				a.showMinimalEntryError(task, source, selection.ReplacementErrorMessage(err))
+			}
 		}
 		return
 	}
