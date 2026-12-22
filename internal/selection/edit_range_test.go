@@ -7,6 +7,29 @@ import (
 	"unicode/utf16"
 )
 
+func TestEditPasteChecksOnlySelectedRange(t *testing.T) {
+	// Updating the suffix of a field used to invalidate a still-selected word.
+	before := editSelection{start: 3, end: 7, text: "word"}
+	current := before
+	current.digest[0]++
+	if !before.matchesPaste(current, "word") {
+		t.Fatal("unrelated edit blocked paste")
+	}
+	if before.matchesPaste(current, "else") {
+		t.Fatal("accepted a different source")
+	}
+	current.text = "else"
+	if before.matchesPaste(current, "word") {
+		t.Fatal("accepted changed text")
+	}
+	current = before
+	current.start++
+	current.end++
+	if before.matchesPaste(current, "word") {
+		t.Fatal("accepted a moved selection")
+	}
+}
+
 func TestReadEditRange(t *testing.T) {
 	// UIA can miss a real Edit selection. EM_GETSEL counts UTF-16 units,
 	// and a selection can change during the separate text read.
@@ -265,5 +288,18 @@ func TestAutomaticEditCaretStopsCopy(t *testing.T) {
 	_, _, err := readEditRange(WithAutomaticReplacement(t.Context()), func() (uint32, uint32, bool) { return 3, 3, true }, nil)
 	if !errors.Is(err, ErrNoSelection) {
 		t.Fatalf("caret: %v", err)
+	}
+}
+
+func TestEditRejectsUnsupportedReplacement(t *testing.T) {
+	// Known editor limits reject the write before dispatch, unlike failed readback.
+	sel := editSelection{start: 1, end: 3}
+	for _, err := range []error{checkEditLines("a\nb", false), sel.checkEditLength(4, 3, 4)} {
+		if !errors.Is(err, errReplacementUnavailable) || AutomaticReplacementMessage(err) == "" {
+			t.Fatalf("silent rejection: %v", err)
+		}
+	}
+	if checkEditLines("a\nb", true) != nil || checkEditLines("a", false) != nil || sel.checkEditLength(4, 2, 4) != nil {
+		t.Fatal("valid replacement rejected")
 	}
 }

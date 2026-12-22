@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"strings"
 	"unicode/utf16"
 )
 
@@ -11,6 +13,13 @@ type editSelection struct {
 	start, end uint32
 	text       string
 	digest     [sha256.Size]byte
+}
+
+// Explicit Paste only replaces the selection. A background update elsewhere
+// in the field must not invalidate it like a delayed translation write.
+func (sel editSelection) matchesPaste(current editSelection, original string) bool {
+	return sel.start == current.start && sel.end == current.end &&
+		sel.text == current.text && sameWindowsText(sel.text, original)
 }
 
 // EM_GETSEL and WM_GETTEXT are separate calls. Only use a nonempty range
@@ -168,4 +177,19 @@ func finishWindowsNative(ctx context.Context, sel Selection, uiaErr error,
 		sel.surface = surfaceObject
 	}
 	return sel, native, nil
+}
+
+func checkEditLines(text string, multiline bool) error {
+	if !multiline && strings.ContainsAny(text, "\r\n") {
+		return fmt.Errorf("cannot insert multiline text into a single-line edit: %w", errReplacementUnavailable)
+	}
+	return nil
+}
+
+// Edit control limits count UTF-16 units after CRLF conversion, excluding NUL.
+func (sel editSelection) checkEditLength(content, replacement int, limit uintptr) error {
+	if uintptr(content-int(sel.end-sel.start)+replacement) > limit {
+		return fmt.Errorf("replacement exceeds the editor's text limit: %w", errReplacementUnavailable)
+	}
+	return nil
 }

@@ -3,6 +3,7 @@ package selection
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -386,4 +387,253 @@ func TestAutomaticReplacementRechecksIA2(t *testing.T) {
 			t.Errorf("IA2 text %q at %d: copy=%t, err=%v", tc.text, tc.start, copy, err)
 		}
 	}
+}
+
+func TestToolbarPasteRejectsChangedSelection(t *testing.T) {
+	// A clipboard shortcut must not write to a different range or reuse an old target.
+	released := 0
+	sel := Selection{Replacement: &Replacement{validatePaste: func(ctx context.Context) error {
+		if !automatic(ctx) {
+			t.Fatal("missing strict selection check")
+		}
+		return ErrSourceChanged
+	}, release: func() { released++ }}}
+	check := func(ctx context.Context) error { return ctx.Err() }
+	for range 2 {
+		if err := sel.runClipboardShortcut(t.Context(), true, check, nil, func() (bool, error) { t.Fatal("dispatched stale paste"); return false, nil }); !errors.Is(err, ErrSourceChanged) {
+			t.Fatal(err)
+		}
+	}
+	if released != 1 {
+		t.Fatal(released)
+	}
+}
+
+func TestAutomaticReplacementFeedback(t *testing.T) {
+	// Successful edits can lose their selection before readback. Never show
+	// a retry prompt for that write, even if a joined error mentions focus.
+	for _, err := range []error{ErrReplacementUnconfirmed, errors.Join(ErrReplacementUnconfirmed, ErrSourceChanged), errors.New("editor did not answer")} {
+		if got := AutomaticReplacementMessage(err); got != "" {
+			t.Errorf("unexpected overlay for %v: %q", err, got)
+		}
+	}
+	for _, err := range []error{ErrSourceChanged, ErrPasteUnavailable, ErrClipboardUnsafe, ErrClipboardVerification} {
+		if got := AutomaticReplacementMessage(err); got == "" || got != ReplacementErrorMessage(err) {
+			t.Errorf("lost actionable feedback for %v: %q", err, got)
+		}
+	}
+}
+
+func TestPasteRestoreFeedback(t *testing.T) {
+	// A restore failure should neither open an overlay nor hide an edit failure.
+	failed := errors.New("failed to restore one format")
+	for _, editErr := range []error{nil, ErrReplacementUnconfirmed, ErrSourceChanged, ErrPasteUnavailable} {
+		err := withPasteRestoreError(editErr, failed)
+		if !errors.Is(err, failed) || editErr != nil && !errors.Is(err, editErr) || AutomaticReplacementMessage(err) != AutomaticReplacementMessage(editErr) {
+			t.Fatalf("edit %v lost its cause or changed feedback: %v", editErr, err)
+		}
+		// A newer copy supersedes the backup and must not be reported as damage.
+		for _, restoreErr := range []error{nil, ErrSourceChanged} {
+			if got := withPasteRestoreError(editErr, restoreErr); got != editErr {
+				t.Fatalf("unexpected restore warning: %v", got)
+			}
+		}
+	}
+}
+
+func TestReplacementRejectedBeforeWrite(t *testing.T) {
+	// A known rejection used to be silenced with ambiguous post-write failures.
+	for _, err := range []error{errReplacementUnavailable, ErrProtectedSelection} {
+		if got := AutomaticReplacementMessage(err); got != "当前位置无法替换选中文字" {
+			t.Fatalf("%v: %q", err, got)
+		}
+	}
+	if got := AutomaticReplacementMessage(errors.Join(ErrReplacementUnconfirmed, errReplacementUnavailable)); got != "" {
+		t.Fatal(got)
+	}
+}
+
+func TestToolbarPasteIA2Fallback(t *testing.T) {
+	// IA2-only editors return a missing UIA pattern on both capture and paste.
+	ctx := WithAutomaticReplacement(t.Context())
+	original := Selection{Via: "msaa", Text: "word", ia2Start: 4}
+	current := original
+	read := func(context.Context) (Selection, error) { return current, nil }
+	if err := validateWindowsShortcut(ctx, original, Selection{}, errUIAPatternMissing, read); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{
+		ErrSourceChanged, ErrProtectedSelection, ErrNoSelection, errUIATimeout, errUIAMiss,
+		errors.Join(errUIAPatternMissing, ErrProtectedSelection),
+	} {
+		if got := validateWindowsShortcut(ctx, original, Selection{}, err, read); !errors.Is(got, err) {
+			t.Fatalf("overrode %v with %v", err, got)
+		}
+	}
+	current.ia2Start++
+	if err := validateWindowsShortcut(ctx, original, Selection{}, errUIAPatternMissing, read); !errors.Is(err, ErrSourceChanged) {
+		t.Fatal("accepted a moved IA2 selection")
+	}
+}
+
+func TestToolbarPasteClipboardEditor(t *testing.T) {
+	// Sublime may expose neither a native range nor a clipboard owner.
+	ctx := WithAutomaticReplacement(t.Context())
+	original := Selection{Text: "word", Via: "clipboard"}
+	for _, readErr := range []error{nil, errUIAPatternMissing, errUIAEmpty} {
+		if err := validateWindowsShortcut(ctx, original, Selection{}, readErr, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, readErr := range []error{errUIAMiss, errUIATimeout, ErrProtectedSelection, ErrSourceChanged} {
+		if err := validateWindowsShortcut(ctx, original, Selection{}, readErr, nil); !errors.Is(err, readErr) {
+			t.Fatalf("ignored %v", readErr)
+		}
+	}
+	for _, current := range []Selection{{Text: "different"}, {uiaReplacementBlocked: true}} {
+		if err := validateWindowsShortcut(ctx, original, current, nil, nil); !errors.Is(err, ErrSourceChanged) {
+			t.Fatal("accepted conflicting selection evidence")
+		}
+	}
+	// UIA can publish the existence of a range before its location arrives.
+	original.uiaOrigin = make(chan uiaLocation, 1)
+	if err := validateWindowsShortcut(ctx, original, Selection{}, nil, nil); !errors.Is(err, ErrSourceChanged) {
+		t.Fatal("treated a pending native range as a clipboard-only selection")
+	}
+	original.uiaOrigin = nil
+	original.uiaLocation.editor = "editor"
+	if err := validateWindowsShortcut(ctx, original, Selection{}, nil, nil); !errors.Is(err, ErrSourceChanged) {
+		t.Fatal("lost the original native range")
+	}
+}
+
+func TestToolbarClipboardDispatch(t *testing.T) {
+	// Focus can change while a native provider is verifying the range.
+	for _, tc := range []struct {
+		name                               string
+		paste, changed, readOnly, canceled bool
+		restore                            ClipboardRestoreState
+		wantErr                            error
+	}{
+		{name: "copy", readOnly: true},
+		{name: "paste", paste: true},
+		{name: "focus changed", paste: true, changed: true, wantErr: ErrSourceChanged},
+		{name: "ownerless copy", paste: true, restore: ClipboardRestoreSkipped},
+		{name: "unsafe paste", paste: true, restore: ClipboardRestoreFailed, wantErr: ErrPasteUnavailable},
+		{name: "read-only", paste: true, readOnly: true, wantErr: ErrPasteUnavailable},
+		{name: "canceled", paste: true, canceled: true, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				changed := false
+				sent, released := 0, 0
+				sel := Selection{ClipboardRestore: tc.restore, Replacement: &Replacement{
+					readOnly: tc.readOnly,
+					validatePaste: func(context.Context) error {
+						changed = tc.changed
+						if tc.canceled {
+							cancel()
+						}
+						return nil
+					},
+					release: func() { released++ },
+				}}
+				err := sel.runClipboardShortcut(ctx, tc.paste, func(ctx context.Context) error {
+					if changed {
+						return ErrSourceChanged
+					}
+					return ctx.Err()
+				}, func() uint32 { return uint32(sent) }, func() (bool, error) { sent++; return true, nil })
+				sel.Replacement.Close()
+				if released != 1 || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && sent != 1) || (tc.wantErr != nil && sent != 0) {
+					t.Fatalf("sent %d, released %d, err %v", sent, released, err)
+				}
+			})
+		})
+	}
+}
+
+// A queued key used to release the clipboard before the editor handled it.
+// Model the next replacement taking a snapshot and staging its own payload.
+func TestToolbarClipboardDelayedConsumption(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		paste        bool
+		wantSnapshot uint32
+	}{
+		{"paste", true, 1},
+		{"copy in two batches", false, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Both contenders must block on a channel owned by this virtual clock.
+				old := clipboardMu
+				t.Cleanup(func() { clipboardMu = old })
+				clipboardMu = make(chan struct{}, 1)
+				clipboardMu <- struct{}{}
+				var board atomic.Uint32
+				board.Store(1)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				sel := Selection{Replacement: &Replacement{validatePaste: func(context.Context) error { return nil }}}
+				defer sel.Replacement.Close()
+				snapshot := make(chan uint32, 1)
+				consumed := make(chan uint32, 1)
+				send := func() (bool, error) {
+					go func() {
+						<-clipboardMu
+						snapshot <- board.Swap(4)
+						clipboardMu <- struct{}{}
+					}()
+					if tc.paste {
+						time.AfterFunc(100*time.Millisecond, func() { consumed <- board.Load() })
+					} else {
+						time.AfterFunc(50*time.Millisecond, func() { board.Store(2) })
+						time.AfterFunc(75*time.Millisecond, func() { board.Store(3) })
+					}
+					cancel() // Queued input outlives the requesting task.
+					return true, nil
+				}
+				if err := sel.runClipboardShortcut(ctx, tc.paste, func(ctx context.Context) error { return ctx.Err() }, board.Load, send); err != nil {
+					t.Fatal(err)
+				}
+				if got := <-snapshot; got != tc.wantSnapshot {
+					t.Fatalf("next transaction backed up %d, want %d", got, tc.wantSnapshot)
+				}
+				if tc.paste {
+					if got := <-consumed; got != 1 {
+						t.Fatalf("pasted staged payload %d", got)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestToolbarClipboardWaitBounds(t *testing.T) {
+	// A rejected dispatch needs no grace period. An ignored Copy must eventually
+	// let subsequent transactions proceed even if the clipboard never changes.
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		shortcut := func(sent bool, err error) error {
+			return (Selection{}).runClipboardShortcut(t.Context(), false,
+				func(context.Context) error { return nil },
+				func() uint32 { return 1 },
+				func() (bool, error) { return sent, err },
+			)
+		}
+		if err := shortcut(false, ErrSourceChanged); err != ErrSourceChanged || time.Since(start) != 0 {
+			t.Fatal("waited for rejected input", err)
+		}
+		if err := shortcut(true, nil); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
+			t.Fatal("unbounded copy wait", err)
+		}
+		partial := errors.New("partial input batch")
+		start = time.Now()
+		if err := shortcut(true, partial); !errors.Is(err, partial) || time.Since(start) != time.Second {
+			t.Fatal("lost the dispatch error or released a partially queued copy early", err)
+		}
+	})
 }

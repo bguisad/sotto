@@ -117,7 +117,10 @@ func prepare(shortcut string, protectClipboard bool, gesture *pointerGesture) (f
 		}
 		var target *macReplacementTarget
 		if wantsReplacement(ctx) {
-			target = &macReplacementTarget{}
+			target = &macReplacementTarget{
+				readOnly: gesture != nil,
+				toolbar:  ctx.Value(replacementKey{}) == toolbarReplacement,
+			}
 		}
 		permission := func() error { return macnative.RequireAccessibility(gesture == nil) }
 		native := func(ctx context.Context) (Selection, error) {
@@ -254,9 +257,9 @@ func readAX(ctx context.Context, s macSource, target *macReplacementTarget, pass
 		if err = setAXSelectionTimeout(ctx, app); err != nil {
 			return
 		}
-		focus := copyAXElementAttribute(app, "AXFocusedUIElement")
+		focus, _ := copyAXElementAttribute(app, "AXFocusedUIElement")
 		if target != nil {
-			target.window = copyAXElementAttribute(app, "AXFocusedWindow")
+			target.window, _ = copyAXElementAttribute(app, "AXFocusedWindow")
 		}
 		if focus == 0 {
 			err = ErrNoSelection
@@ -271,16 +274,21 @@ func readAX(ctx context.Context, s macSource, target *macReplacementTarget, pass
 			enabled, known := macAXEnabled(focus)
 			target.disabled = known && !enabled
 		}
-		// Only the focused element's range may authorize replacement.
-		// Ancestor text can translate even if it has no editable target.
 		var span axTextRange
 		sel, err = readAXElementSelection(ctx, focus, &outcome, &span)
-		if target != nil && (err == nil || automatic(ctx)) {
+		// A subsequent clipboard read must not authorize editing a different range.
+		if target != nil && (err == nil || automatic(ctx) || target.toolbar) {
 			target.span = span
 		}
+		// Ancestor text can be translated but does not identify the focused
+		// edit target. A native miss can still lead to a successful Copy.
+		focusedText := err == nil
 		if err == errTrySelectionParent {
 			hit = "ancestor"
 			sel, err = readAXParents(ctx, focus, s.pid, &outcome)
+		}
+		if target != nil && target.toolbar && !target.disabled && ctx.Err() == nil && (focusedText || err == ErrNoSelection) {
+			target.readOnly = !target.toolbarEditable(focus, err == ErrNoSelection)
 		}
 		if err == nil && outcome == "range" {
 			hit = "range"
@@ -364,16 +372,20 @@ func macPointerSurface(ctx context.Context, point mygo.Point) (int32, selectionS
 }
 
 // The caller owns the returned element reference.
-func copyAXElementAttribute(node uintptr, attribute string) uintptr {
+func copyAXElementAttribute(node uintptr, attribute string) (uintptr, int32) {
 	var value uintptr
 	code := axAttribute(node, macnative.String(attribute), &value)
 	if value != 0 {
 		if code == 0 && cfTypeID(value) == axElementID() {
-			return value
+			return value, code
 		}
 		cfRelease(value)
 	}
-	return 0
+	return 0, code
+}
+
+func axAttributeMissing(code int32) bool {
+	return code == axAttributeUnsupported || code == axNoValue
 }
 
 func macAXEnabled(node uintptr) (enabled, known bool) {
@@ -533,7 +545,7 @@ func readAXElementSelection(ctx context.Context, node uintptr, outcome *string, 
 	if err := ctx.Err(); err != nil {
 		return Selection{}, err
 	}
-	if code != 0 && code != axAttributeUnsupported && code != axNoValue {
+	if code != 0 && !axAttributeMissing(code) {
 		*outcome = "miss"
 		return Selection{}, ErrNoSelection
 	}
@@ -679,4 +691,42 @@ func WindowOwnsForeground(handle uintptr) bool {
 		owns = macnative.WindowContains(objc.ID(handle), key) || macnative.MenuWindow(key)
 	})
 	return owns
+}
+
+// A successful Copy proves that text is readable, not that it can be edited.
+func (target *macReplacementTarget) toolbarEditable(focus uintptr, copyFallback bool) bool {
+	if focus == 0 {
+		return false
+	}
+	if editable, code := macAXBoolean(focus, "AXEditable"); code == 0 {
+		return editable
+	} else if !axAttributeMissing(code) {
+		return false
+	}
+	role, code := axStringAttribute(focus, "AXRole")
+	if code != 0 || role == "" || macControlSurface(role) == surfaceObject {
+		return false
+	}
+	if role == "AXStaticText" || role == "AXLink" || loadAXReplacement() != nil {
+		return false
+	}
+	// A read-only textarea can have the same role as an editable one.
+	var writable bool
+	if code := axIsSettable(focus, macnative.String("AXSelectedText"), &writable); code == 0 {
+		return writable
+	} else if !axAttributeMissing(code) {
+		return false
+	}
+	switch role {
+	case "AXTextField", "AXTextArea", "AXComboBox":
+		return true
+	case "AXWindow":
+		// Some custom editors expose only the window and rely on keyboard Copy.
+		if !copyFallback || target.window == 0 || !cfEqualAX(target.window, focus) {
+			return false
+		}
+		subrole, code := axStringAttribute(focus, "AXSubrole")
+		return code == 0 && subrole == "AXStandardWindow"
+	}
+	return false
 }

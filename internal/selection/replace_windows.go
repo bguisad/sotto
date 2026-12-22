@@ -105,6 +105,12 @@ func (e winEdit) editStyle() (style uintptr, enabled, known bool) {
 const editStylePassword = 0x0020
 const editStyleReadOnly = 0x0800
 
+// Unknown control styles are common in custom editors that support Ctrl+V.
+func (e winEdit) editBlocked() bool {
+	style, enabled, known := e.editStyle()
+	return known && (!enabled || style&(editStyleReadOnly|editStylePassword) != 0)
+}
+
 func (e winEdit) style() (uintptr, bool) {
 	style, enabled, known := e.editStyle()
 	unicode, _, _ := procEditWindowUnicode.Call(e.control)
@@ -190,10 +196,7 @@ func (e winEdit) readReplacementRange(ctx context.Context) (editSelection, []uin
 }
 
 func (e winEdit) replacement(ctx context.Context, original Selection, native editSelection) *Replacement {
-	if e.thread == 0 || original.Text == "" || original.uiaReplacementBlocked {
-		return nil
-	}
-	if style, enabled, known := e.editStyle(); known && (!enabled || style&(editStyleReadOnly|editStylePassword) != 0) {
+	if e.thread == 0 || original.Text == "" || original.uiaReplacementBlocked || e.editBlocked() {
 		return nil
 	}
 	if native.text == "" {
@@ -210,7 +213,8 @@ func (e winEdit) replacement(ctx context.Context, original Selection, native edi
 		native = editSelection{}
 	}
 	return &Replacement{
-		focus: e.requestReplacementFocus,
+		focus:         e.requestReplacementFocus,
+		validatePaste: func(ctx context.Context) error { return e.validatePaste(ctx, original, native) },
 		apply: func(ctx context.Context, text string) error {
 			if err := e.verifyReplacementFocus(ctx); err != nil {
 				return err
@@ -223,7 +227,7 @@ func (e winEdit) replacement(ctx context.Context, original Selection, native edi
 					return ErrSourceChanged
 				}
 			}
-			if style, enabled, known := e.editStyle(); known && (!enabled || style&(editStyleReadOnly|editStylePassword) != 0) {
+			if e.editBlocked() {
 				return ErrSourceChanged
 			}
 			if sameWindowsText(native.text, original.Text) {
@@ -277,13 +281,13 @@ func (e winEdit) replace(ctx context.Context, sel editSelection, text string) er
 	if !ok {
 		return ErrSourceChanged
 	}
-	if style&editStyleMultiline == 0 && strings.ContainsAny(text, "\r\n") {
-		return fmt.Errorf("cannot insert multiline text into a single-line edit")
+	if err := checkEditLines(text, style&editStyleMultiline != 0); err != nil {
+		return err
 	}
 	text = strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\n", "\r\n")
 	replacement, err := windows.UTF16FromString(text)
 	if err != nil {
-		return fmt.Errorf("encode replacement: %w", err)
+		return fmt.Errorf("encode replacement: %w: %w", errReplacementUnavailable, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -302,8 +306,8 @@ func (e winEdit) replace(ctx context.Context, sel editSelection, text string) er
 	if current != sel || threadFocus(e.thread) != e.control || !sameForeground(e.window, e.pid) {
 		return ErrSourceChanged
 	}
-	if length := len(content) - int(sel.end-sel.start) + len(replacement) - 1; length > editTextLimit || uintptr(length) > limit {
-		return fmt.Errorf("replacement exceeds the editor's text limit")
+	if err := sel.checkEditLength(len(content), len(replacement)-1, min(limit, editTextLimit)); err != nil {
+		return err
 	}
 	expected := windows.UTF16ToString(content[:sel.start]) + text + windows.UTF16ToString(content[sel.end:])
 	if err := ctx.Err(); err != nil {
@@ -315,7 +319,7 @@ func (e winEdit) replace(ctx context.Context, sel editSelection, text string) er
 		return err
 	}
 	if actual := e.readText(); actual == nil || windows.UTF16ToString(actual) != expected {
-		return fmt.Errorf("could not verify the new edit contents")
+		return fmt.Errorf("could not verify the new edit contents: %w", ErrReplacementUnconfirmed)
 	}
 	return nil
 }
