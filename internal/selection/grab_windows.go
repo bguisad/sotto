@@ -40,8 +40,7 @@ func prepare(_ string, protectClipboard bool, gesture *pointerGesture) (func(con
 		if gesture != nil {
 			point := gesture.release
 			_, hitPID := windowThread(windowAtPhysicalPoint(int32(point.X), int32(point.Y)))
-			if hitPID != 0 && hitPID != pid && policyForApp(processExecutable(hitPID)) == skipScreenshots {
-				logSelection(ctx, "passive=skipped reason=screenshot_app")
+			if hitPID != 0 && hitPID != pid && policyForApp(processExecutable(hitPID)).skipRead(ctx) {
 				return Selection{}, ErrNoSelection
 			}
 			if err := check(ctx); err != nil {
@@ -76,7 +75,11 @@ func prepare(_ string, protectClipboard bool, gesture *pointerGesture) (func(con
 		if sourceErr := check(ctx); sourceErr != nil {
 			return Selection{}, fmt.Errorf("foreground after UIA: %w", sourceErr)
 		}
-		sel, native, err := finishWindowsNative(ctx, sel, err, edit, source.readMSAA)
+		var document documentControl
+		if sel.Text == "" {
+			document = windowsDocumentControl(appID, source.controlClass, source.readWordSelection)
+		}
+		sel, native, err := finishWindowsNative(ctx, sel, err, edit, source.readMSAA, document.readRange)
 		if err != nil {
 			return Selection{}, err
 		}
@@ -96,8 +99,9 @@ func prepare(_ string, protectClipboard bool, gesture *pointerGesture) (func(con
 		if automatic(ctx) && (capture == nil || sel.uiaReplacementBlocked) {
 			return Selection{}, ErrNoSelection
 		}
+		policy = policy.forDocumentControl(document)
 		var down, up cursorShape
-		if gesture != nil && policy == normalSelection && sel.surface != surfaceObject {
+		if gesture != nil && policy.needsSurface() && !policy.allowCustomCursor && sel.surface != surfaceObject {
 			down, up = windowsCursors(gesture.downCursor, gesture.upCursor)
 		}
 		if err := policy.checkCopy(ctx, sel.surface, down, up); err != nil {

@@ -138,7 +138,7 @@ func readAccessibleRange(ctx context.Context, offsets func() (int32, int32, bool
 // already captured range or weaken a provider's paste restrictions.
 func finishWindowsNative(ctx context.Context, sel Selection, uiaErr error,
 	readEdit func(context.Context) (editSelection, error),
-	readMSAA func(context.Context) (Selection, error),
+	readMSAA, readDocument nativeRangeReader,
 ) (Selection, editSelection, error) {
 	var native editSelection
 	if err := ctx.Err(); err != nil {
@@ -171,12 +171,45 @@ func finishWindowsNative(ctx context.Context, sel Selection, uiaErr error,
 		return Selection{}, editSelection{}, err
 	}
 	if legacy.Text != "" {
-		sel.Text, sel.Via, sel.ia2Start = legacy.Text, legacy.Via, legacy.ia2Start
+		sel.Text, sel.Via, sel.rangeStart = legacy.Text, legacy.Via, legacy.rangeStart
 	}
 	if legacy.surface == surfaceObject {
 		sel.surface = surfaceObject
 	}
+	if err := sel.readDocumentRange(ctx, readDocument); err != nil {
+		return Selection{}, editSelection{}, err
+	}
 	return sel, native, nil
+}
+
+type nativeRangeReader func(context.Context) (Selection, error)
+
+func (sel *Selection) readDocumentRange(ctx context.Context, read nativeRangeReader) error {
+	if read == nil || sel.Text != "" || sel.surface == surfaceObject || sel.uiaOrigin != nil || sel.uiaLocation.editor != "" {
+		return nil
+	}
+	selected, err := read(ctx)
+	// A plain miss leaves the copy decision to the control's policy.
+	if errors.Is(err, ErrNoSelection) {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	sel.Text, sel.Via, sel.rangeStart = selected.Text, selected.Via, selected.rangeStart
+	sel.uiaReplacementBlocked = sel.uiaReplacementBlocked || selected.uiaReplacementBlocked
+	return nil
+}
+
+func (read nativeRangeReader) recheck(ctx context.Context, original Selection) error {
+	current, err := read(ctx)
+	if err != nil {
+		return err
+	}
+	if current.Text == "" || current.Text != original.Text || current.rangeStart != original.rangeStart {
+		return ErrSourceChanged
+	}
+	return ctx.Err()
 }
 
 func checkEditLines(text string, multiline bool) error {
