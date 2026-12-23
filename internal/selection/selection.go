@@ -29,6 +29,7 @@ const (
 	SelectionPointerCancel SelectionPointerKind = iota
 	SelectionPointerDown
 	SelectionPointerUp
+	SelectionPointerContext
 	SelectionPointerSourceChanged
 )
 
@@ -50,9 +51,10 @@ func WindowHasFocus(w *mygo.Window) bool {
 // Selection is what a grab found. Rect is the selection's on-screen
 // bounds, when the path could see them, for placing the bubble.
 type Selection struct {
-	Text    string
-	Rect    Rect
-	HasRect bool
+	SourceAppID string // Foreground executable or bundle ID for passive selections.
+	Text        string
+	Rect        Rect
+	HasRect     bool
 	// Via is the path that produced it: "uia", "edit", "msaa", "ax", "clipboard", or "stdin".
 	Via                   string
 	ClipboardRestore      ClipboardRestoreState
@@ -168,6 +170,6 @@ func Prepare(shortcut string, protectClipboard bool) func(context.Context) (Sele
 
 // PreparePassive never prompts for permission or simulates copy in known
 // remote desktop clients. Keep the release point in native screen coordinates.
-func PreparePassive(protectClipboard bool, down, up SelectionPointer) (read func(context.Context) (Selection, error), check func(context.Context) error) {
-	return prepare("", protectClipboard, &pointerGesture{downCursor: down.cursor, upCursor: up.cursor, release: up.Point})
+func PreparePassive(protectClipboard bool, down, up SelectionPointer, allowApp func(string) bool) (read func(context.Context) (Selection, error), check func(context.Context) error) {
+	return prepare("", protectClipboard, &pointerGesture{allowApp: allowApp, downCursor: down.cursor, upCursor: up.cursor, release: up.Point})
 }

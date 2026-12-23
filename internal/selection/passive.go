@@ -10,6 +10,7 @@ import (
 // The button is offered only after reading text. A mouse gesture alone
 // doesn't authorize a copy in a drawing surface or an object selection.
 type pointerGesture struct {
+	allowApp             func(string) bool
 	downCursor, upCursor uintptr
 	release              mygo.Point
 }
@@ -76,22 +77,26 @@ func policyForApp(id string) selectionPolicy {
 
 // A nil gesture is an explicit shortcut. Avoid all passive lookups in
 // that path, including cross-thread bundle resolution.
-func (g *pointerGesture) sourcePolicy(ctx context.Context, lookup func() string) (selectionPolicy, error) {
+func (g *pointerGesture) sourcePolicy(ctx context.Context, lookup func() string) (selectionPolicy, string, error) {
 	if err := ctx.Err(); err != nil {
-		return normalSelection, err
+		return normalSelection, "", err
 	}
 	if g == nil {
-		return explicitSelection, nil
+		return explicitSelection, "", nil
 	}
-	policy := policyForApp(lookup())
+	id := lookup()
+	policy := policyForApp(id)
 	if err := ctx.Err(); err != nil {
-		return normalSelection, err
+		return normalSelection, "", err
 	}
 	if policy == skipScreenshots {
 		logSelection(ctx, "passive=skipped reason=screenshot_app")
-		return policy, ErrNoSelection
+		return policy, "", ErrNoSelection
 	}
-	return policy, nil
+	if g.allowApp != nil && !g.allowApp(id) {
+		return policy, "", ErrNoSelection
+	}
+	return policy, id, nil
 }
 
 // Only these policies can reach copy after a native miss. Avoid probing
