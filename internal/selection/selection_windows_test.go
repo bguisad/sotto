@@ -3,7 +3,6 @@
 package selection
 
 import (
-	"errors"
 	"os"
 	"testing"
 	"unsafe"
@@ -34,10 +33,13 @@ func TestKeyboardInputLayout(t *testing.T) {
 
 func TestCopyKeyEventsTagEveryEventAndPreserveHeldModifiers(t *testing.T) {
 	for _, held := range []bool{false, true} {
-		events := copyKeyEvents(copyChord{modifiers: []uint16{vkControl}, key: vkC}, 123, func(uint16) bool { return held })
+		events := clipboardKeyEvents(vkC, 123, held)
 		want := 4
 		if held {
 			want = 2
+		}
+		if !held && (len(events) != 4 || events[0].WVk != vkControl || events[3].WVk != vkControl || events[3].DwFlags != keyeventfKeyUp) {
+			t.Fatal("missing Ctrl down/up around clipboard shortcut")
 		}
 		if len(events) != want {
 			t.Fatalf("got %d events, want %d", len(events), want)
@@ -53,49 +55,18 @@ func TestCopyKeyEventsTagEveryEventAndPreserveHeldModifiers(t *testing.T) {
 	}
 }
 
+// Without the extended flag, editors can mistake Insert for a keypad key.
+func TestCopyUsesExtendedInsert(t *testing.T) {
+	events := clipboardKeyEvents(windowsCopyKey("mintty"), 123, false)
+	if len(events) != 4 || events[1].DwFlags != keyeventfExtended || events[2].DwFlags != keyeventfExtended|keyeventfKeyUp {
+		t.Fatalf("unexpected Insert key events: %+v", events)
+	}
+}
+
 func TestKeyboardHookLayout(t *testing.T) {
 	var input keyboardHookInput
 	if unsafe.Sizeof(input) != 24 || unsafe.Offsetof(input.extra) != 16 {
 		t.Fatal("KBDLLHOOKSTRUCT layout does not match 64-bit Windows")
-	}
-}
-
-func TestCopyChordFor(t *testing.T) {
-	// Ctrl+C is the copy in nearly every app, but not in a terminal. In
-	// Windows Terminal even Ctrl+Shift+C reaches the shell as an interrupt
-	// when nothing is selected, so there is no safe chord to send.
-	tests := []struct {
-		class string
-		key   uint16
-		mods  []uint16
-		safe  bool
-	}{
-		{"ConsoleWindowClass", vkInsert, []uint16{vkControl}, true},
-		{"mintty", vkInsert, []uint16{vkControl}, true},
-		{"CASCADIA_HOSTING_WINDOW_CLASS", 0, nil, false},
-		{"Chrome_WidgetWin_1", vkC, []uint16{vkControl}, true},
-	}
-	for _, tt := range tests {
-		got, safe := copyChordFor(tt.class)
-		if safe != tt.safe {
-			t.Errorf("copyChordFor(%q) safe = %v, want %v", tt.class, safe, tt.safe)
-		}
-		if !tt.safe {
-			continue
-		}
-		if got.key != tt.key {
-			t.Errorf("copyChordFor(%q).key = 0x%X, want 0x%X", tt.class, got.key, tt.key)
-		}
-		if len(got.modifiers) != len(tt.mods) {
-			t.Errorf("copyChordFor(%q) modifiers = %v, want %v", tt.class, got.modifiers, tt.mods)
-			continue
-		}
-		for i := range tt.mods {
-			if got.modifiers[i] != tt.mods[i] {
-				t.Errorf("copyChordFor(%q) modifiers = %v, want %v", tt.class, got.modifiers, tt.mods)
-				break
-			}
-		}
 	}
 }
 
@@ -130,25 +101,5 @@ func TestUIAParentSearchStopsAtProtectedOrCapturedRange(t *testing.T) {
 	sel.publishUIARange(make(chan Selection, 1))
 	if missingUIARange(sel, nil) {
 		t.Fatal("substituted another provider after starting clipboard copy")
-	}
-}
-
-// Some foreground apps publish usable text without assigning an owner window.
-func TestCopyWithMissingOwnerCannotRestoreEarlierClipboard(t *testing.T) {
-	for _, tc := range []struct {
-		hwnd       uintptr
-		pid        uint32
-		canRestore bool
-		wantErr    error
-	}{
-		{0, 0, false, nil},
-		{1, 7, true, nil},
-		{1, 8, false, ErrSourceChanged},
-		{1, 0, false, ErrSourceChanged},
-	} {
-		restore, err := classifyClipboardOwner(7, tc.hwnd, tc.pid)
-		if restore != tc.canRestore || !errors.Is(err, tc.wantErr) || errors.Is(err, ErrClipboardVerification) != (tc.wantErr != nil) {
-			t.Errorf("owner (%d, %d): restore=%t err=%v", tc.hwnd, tc.pid, restore, err)
-		}
 	}
 }

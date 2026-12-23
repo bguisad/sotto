@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func (e winEdit) paste(ctx context.Context, original Selection, text string) (err error) {
+func (e winEdit) paste(ctx context.Context, original Selection, text string, protectClipboard bool) error {
 	if sameWindowsText(original.Text, text) {
 		return nil
 	}
@@ -50,13 +50,9 @@ func (e winEdit) paste(ctx context.Context, original Selection, text string) (er
 
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	snapshot, before, err := saveClipboard()
+	saved, before, err := backupWindowsClipboard(ctx, protectClipboard, 0)
 	if err != nil {
-		return fmt.Errorf("back up clipboard for paste: %w: %w", ErrClipboardUnsafe, err)
-	}
-	saved, err := prepareClipboardRestore(snapshot)
-	if err != nil {
-		return fmt.Errorf("prepare clipboard backup: %w: %w", ErrClipboardUnsafe, err)
+		return err
 	}
 	defer func() { saved.free() }()
 	staged, err := prepareClipboardRestore(&clipboardSnapshot{formats: []clipboardFormat{{id: cfUnicodeText, data: data}}})
@@ -83,43 +79,53 @@ func (e winEdit) paste(ctx context.Context, original Selection, text string) (er
 
 	var restoreGuard func() bool
 	defer func() {
-		if restoreGuard == nil {
+		if saved == nil || restoreGuard == nil {
 			return
 		}
-		restoreErr := saved.restore(restoreGuard)
-		err = withPasteRestoreError(err, restoreErr)
+		logPasteRestore(ctx, saved.restore(restoreGuard))
 	}()
 
-	var copyOwned bool
+	verifyClipboard := func() error {
+		if clipboardSeq() != before {
+			return ErrClipboardVerification
+		}
+		return nil
+	}
 	if needsCopy {
-		chord, ok := copyChordFor(windowClass(e.window))
-		if !ok {
+		key := windowsCopyKey(windowClass(e.window))
+		if key == 0 {
 			return ErrSourceChanged
 		}
 		var stage string
-		copied, sequence, owned, err := readWindowsCopy(ctx, e.pid, chord, before, watch, sourceValid, &stage)
+		copied, stamp, err := readWindowsCopy(ctx, key, before, watch, sourceValid, &stage)
 		if err != nil {
 			if !errors.Is(err, ErrSourceChanged) {
 				err = errors.Join(ErrClipboardVerification, err)
 			}
 			return fmt.Errorf("verify selection (%s): %w", stage, err)
 		}
-		before = sequence
-		copyOwned = owned
-		if owned {
-			restoreGuard = func() bool { return checkCopiedClipboard(e.pid, sequence, true) == nil }
-		}
-		backup, err := windowsCopyBackup(original.Text, copied, owned, sequence, saveClipboard)
-		if err != nil {
-			return fmt.Errorf("verify copied selection: %w", err)
-		}
-		if backup != nil {
-			verified, err := prepareClipboardRestore(backup)
-			if err != nil {
-				return fmt.Errorf("preserve verified copy: %w: %w", ErrClipboardVerification, err)
+		before = stamp.sequence
+		verifyClipboard = stamp.check
+		verifyErr := stamp.verifyText(original.Text, copied)
+		if stamp.canRestore() {
+			restoreGuard = func() bool {
+				if !check() || stamp.check() != nil {
+					return false
+				}
+				_, pid := windowThread(stamp.owner)
+				return stamp.canUndoVerification(verifyErr == nil, e.pid, pid)
 			}
+		}
+		if verifyErr != nil {
+			return fmt.Errorf("verify copied selection: %w", verifyErr)
+		}
+		if !stamp.canRestore() {
+			// The earlier clipboard must never replace an ownerless copy.
 			saved.free()
-			saved = verified
+			saved, _, err = backupWindowsClipboard(ctx, protectClipboard, before)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -127,13 +133,7 @@ func (e winEdit) paste(ctx context.Context, original Selection, text string) (er
 		if !check() {
 			return ErrSourceChanged
 		}
-		if needsCopy {
-			return checkCopiedClipboard(e.pid, before, copyOwned)
-		}
-		if clipboardSeq() != before {
-			return ErrClipboardVerification
-		}
-		return nil
+		return verifyClipboard()
 	})
 	if !changed {
 		if writeErr != nil {
@@ -154,17 +154,17 @@ func (e winEdit) paste(ctx context.Context, original Selection, text string) (er
 	if err != nil {
 		return fmt.Errorf("publish replacement clipboard: %w: %w", ErrClipboardVerification, err)
 	}
-	if readClipboardText() != text || !ownsClipboard() {
+	if readClipboardText() != text {
 		return ErrClipboardVerification
 	}
 	if !check() {
 		return ErrSourceChanged
 	}
-
-	var dispatchErr error
-	if !sendCopy(copyChord{modifiers: []uint16{vkControl}, key: vkV}, watch.marker) {
-		dispatchErr = fmt.Errorf("paste key batch was not fully queued")
+	if !ownsClipboard() {
+		return ErrClipboardVerification
 	}
+
+	_, dispatchErr := sendClipboardKey(vkV, watch.marker)
 
 	if current.uiaLocation.editor == "" {
 		return awaitPastedText(ctx, dispatchErr, nil)

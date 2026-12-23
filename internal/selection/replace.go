@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -26,11 +25,11 @@ type Replacement struct {
 	readOnly      bool
 	validatePaste func(context.Context) error
 	focus         func(uintptr) error
-	apply         func(context.Context, string) error
+	apply         func(context.Context, string, bool) error
 	release       func()
 }
 
-func (r *Replacement) take() (func(context.Context, string) error, func(context.Context) error, func()) {
+func (r *Replacement) take() (func(context.Context, string, bool) error, func(context.Context) error, func()) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	apply, validate, release := r.apply, r.validatePaste, r.release
@@ -60,7 +59,7 @@ func (r *Replacement) Close() {
 }
 
 // Apply runs off the UI thread and owns the target until it returns.
-func (r *Replacement) Apply(ctx context.Context, text string) error {
+func (r *Replacement) Apply(ctx context.Context, text string, protectClipboard bool) error {
 	apply, _, release := r.take()
 	if release != nil {
 		defer release()
@@ -74,18 +73,16 @@ func (r *Replacement) Apply(ctx context.Context, text string) error {
 	// Bound the editor write independently of translation time.
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return apply(ctx, text)
+	return apply(ctx, text, protectClipboard)
 }
 
 var errReplacementUnavailable = errors.New("replacement unavailable")
 
-// Keep restoration errors in the log without changing automatic edit feedback.
-// A newer clipboard owner intentionally prevents restoration.
-func withPasteRestoreError(editErr, restoreErr error) error {
-	if restoreErr == nil || errors.Is(restoreErr, ErrSourceChanged) {
-		return editErr
+// A failed restore cannot undo a dispatched paste. Avoid prompting a second edit.
+func logPasteRestore(ctx context.Context, err error) {
+	if err != nil && !errors.Is(err, ErrSourceChanged) {
+		logSelection(ctx, "restore clipboard after paste: %v", err)
 	}
-	return errors.Join(editErr, fmt.Errorf("restore clipboard after paste: %w", restoreErr))
 }
 
 // Manual replacement closes the bubble, so retain its fallback feedback.
@@ -106,10 +103,10 @@ func AutomaticReplacementMessage(err error) string {
 		return "请松开快捷键和鼠标按键后重试"
 	case errors.Is(err, ErrPasteUnavailable):
 		return "当前位置无法粘贴译文"
-	case errors.Is(err, ErrClipboardUnsafe):
-		return "无法安全备份剪贴板，已取消替换"
+	case errors.Is(err, ErrClipboardBackupRequired):
+		return "无法安全备份剪贴板，已取消操作"
 	case errors.Is(err, ErrClipboardVerification):
-		return "无法核实剪贴板来源或内容，已取消替换"
+		return "无法替换原文，请重新划词"
 	case errors.Is(err, ErrSourceChanged), errors.Is(err, ErrNoSelection):
 		return "原选区已变化，请重新划词"
 	case errors.Is(err, errReplacementUnavailable), errors.Is(err, ErrProtectedSelection):
@@ -222,32 +219,6 @@ func settleWindowsPaste(ctx context.Context, before, written uint32, writeErr er
 		return written, errors.Join(writeErr, err)
 	}
 	return stable, writeErr
-}
-
-// A fresh, stable copy can confirm the selected text even when the editor
-// publishes no owner HWND. In that case preserve the verified copy itself:
-// its publication cannot authorize rolling back to the pre-copy clipboard.
-func windowsCopyBackup(original, copied string, owned bool, sequence uint32, snapshot func() (*clipboardSnapshot, uint32, error)) (*clipboardSnapshot, error) {
-	if copied == "" {
-		return nil, ErrClipboardVerification
-	}
-	if !sameWindowsText(original, copied) {
-		return nil, ErrSourceChanged
-	}
-	if owned {
-		return nil, nil
-	}
-	if sequence == 0 {
-		return nil, ErrClipboardVerification
-	}
-	current, seq, err := snapshot()
-	if err != nil {
-		return nil, errors.Join(ErrClipboardVerification, err)
-	}
-	if seq != sequence {
-		return nil, ErrClipboardVerification
-	}
-	return current, nil
 }
 
 // Recheck the native selection when available. A clipboard-only editor
