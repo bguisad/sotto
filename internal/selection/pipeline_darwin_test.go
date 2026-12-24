@@ -28,7 +28,7 @@ func TestMacSelectionFallbackAndPermission(t *testing.T) {
 		{readErr: ErrProtectedSelection, wantErr: ErrProtectedSelection},
 	} {
 		copied := false
-		_, err := readMacSelection(context.Background(), explicitSelection, nil, func(ctx context.Context) error { return ctx.Err() }, func() error { return tc.permissionErr }, func(context.Context, *selectionPolicy) (Selection, error) {
+		_, err := readMacSelection(context.Background(), explicitSelection, nil, func(ctx context.Context) error { return ctx.Err() }, func() error { return tc.permissionErr }, func(context.Context) (Selection, error) {
 			return Selection{Text: tc.text}, tc.readErr
 		}, func(context.Context) (Selection, error) { copied = true; return Selection{Text: "copy"}, nil })
 		if copied != tc.copied || !errors.Is(err, tc.wantErr) {
@@ -48,7 +48,7 @@ func TestMacSelectionDropsTextWhenSourceChangesAfterAX(t *testing.T) {
 	var sourceErr error
 	sel, err := readMacSelection(t.Context(), explicitSelection, nil, func(context.Context) error { return sourceErr },
 		func() error { return nil },
-		func(context.Context, *selectionPolicy) (Selection, error) {
+		func(context.Context) (Selection, error) {
 			sourceErr = ErrSourceChanged
 			return Selection{Text: "previous window", HasRect: true}, nil
 		}, func(context.Context) (Selection, error) {
@@ -116,11 +116,15 @@ func TestMacSelectionCopyPolicy(t *testing.T) {
 		{name: "native text in design app", policy: policyForApp("com.adobe.Photoshop"), surface: surfaceObject, text: "selected"},
 		{name: "remote miss", policy: policyForApp("com.apple.ScreenSharing")},
 		{name: "preview", down: cursorArrow, up: cursorArrow},
-		{name: "pan", down: cursorOther, up: cursorOther},
+		{name: "pan", down: cursorManipulation, up: cursorManipulation},
+		// With only a focused window, AX returns the pointer hit directly.
+		{name: "window resize over text", surface: surfaceText, down: cursorManipulation, up: cursorArrow},
+		{name: "window resize ending on I-beam", down: cursorManipulation, up: cursorText},
+		{name: "native text during resize", down: cursorManipulation, text: "selected"},
 		{name: "lost release", down: cursorArrow},
 		{name: "text start", down: cursorText, up: cursorArrow, copy: true},
 		{name: "text end", down: cursorArrow, up: cursorText, copy: true},
-		{name: "unavailable", copy: true},
+		{name: "unavailable"},
 		{name: "native wins", down: cursorArrow, up: cursorArrow, text: "selected"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -130,7 +134,7 @@ func TestMacSelectionCopyPolicy(t *testing.T) {
 			}
 			copied := false
 			got, err := readMacSelection(t.Context(), tc.policy, gesture, func(ctx context.Context) error { return ctx.Err() }, func() error { return nil },
-				func(context.Context, *selectionPolicy) (Selection, error) {
+				func(context.Context) (Selection, error) {
 					if tc.text == "" {
 						return Selection{surface: tc.surface}, ErrNoSelection
 					}
@@ -140,6 +144,12 @@ func TestMacSelectionCopyPolicy(t *testing.T) {
 					return Selection{Text: "copied"}, nil
 				})
 			want := tc.text
+			if gesture != nil && tc.copy {
+				if copied || got.Deferred == nil || err != nil {
+					t.Fatalf("expected deferred read, got %+v, %v", got, err)
+				}
+				got, err = got.Deferred.Read(t.Context())
+			}
 			if tc.copy {
 				want = "copied"
 			}

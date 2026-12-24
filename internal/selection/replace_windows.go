@@ -197,7 +197,7 @@ func (e winEdit) readReplacementRange(ctx context.Context) (editSelection, []uin
 }
 
 func (e winEdit) replacement(ctx context.Context, original Selection, native editSelection) *Replacement {
-	if e.thread == 0 || original.Text == "" || original.uiaReplacementBlocked || e.editBlocked() {
+	if e.thread == 0 || original.Text == "" || original.EditBlocked || e.editBlocked() {
 		return nil
 	}
 	if native.text == "" {
@@ -214,8 +214,7 @@ func (e winEdit) replacement(ctx context.Context, original Selection, native edi
 		native = editSelection{}
 	}
 	return &Replacement{
-		focus:         e.requestReplacementFocus,
-		validatePaste: func(ctx context.Context) error { return e.validatePaste(ctx, original, native) },
+		focus: e.requestReplacementFocus,
 		apply: func(ctx context.Context, text string, protectClipboard bool) error {
 			if err := e.verifyReplacementFocus(ctx); err != nil {
 				return err

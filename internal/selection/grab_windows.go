@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -56,7 +58,7 @@ func prepare(_ string, protectClipboard bool, gesture *pointerGesture) (func(con
 		default:
 			thread, _ := windowThread(hwnd)
 			source.thread, source.control = thread, threadFocus(thread)
-			if wantsReplacement(ctx) {
+			if wantsReplacement(ctx) || gesture != nil {
 				capture = make(chan Selection, 1)
 			}
 			if style, enabled, known := source.editStyle(); known {
@@ -75,47 +77,49 @@ func prepare(_ string, protectClipboard bool, gesture *pointerGesture) (func(con
 		if sourceErr := check(ctx); sourceErr != nil {
 			return Selection{}, fmt.Errorf("foreground after UIA: %w", sourceErr)
 		}
-		var document documentControl
-		if sel.Text == "" {
-			document = windowsDocumentControl(appID, source.controlClass, source.readWordSelection)
+		var readDocument nativeRangeReader
+		if sel.Text == "" && isWPSWriter(appID, source.controlClass) {
+			readDocument = source.readWordSelection
 		}
-		sel, native, err := finishWindowsNative(ctx, sel, err, edit, source.readMSAA, document.readRange)
+		sel, native, err := finishWindowsNative(ctx, sel, err, edit, source.readMSAA, readDocument)
 		if err != nil {
 			return Selection{}, err
 		}
 		if !source.current() {
 			return Selection{}, ErrSourceChanged
 		}
+		sel.SourceAppID = appID
+		sel.CopyUnavailable = windowsCopyKey(class) == 0
+		sel.shortcut = &shortcutTarget{check: source.checkShortcut}
+		sel.EditBlocked = sel.EditBlocked || source.thread == 0 || source.editBlocked()
+		captureTarget := wantsReplacement(ctx) && !sel.EditBlocked
 		if sel.Text != "" {
-			sel.SourceAppID = appID
-			if gesture != nil {
-				sel.CopyUnavailable = windowsCopyKey(class) == 0
-			}
-			if capture != nil {
+			if captureTarget {
 				sel.Replacement = source.replacement(ctx, sel, native)
 			}
 			return sel, nil
 		}
-		if automatic(ctx) && (capture == nil || sel.uiaReplacementBlocked) {
+		if automatic(ctx) && !captureTarget {
 			return Selection{}, ErrNoSelection
 		}
-		policy = policy.forDocumentControl(document)
+		copyText := func(action context.Context) (Selection, error) {
+			if err := source.checkShortcut(action, false); err != nil {
+				return Selection{}, err
+			}
+			copied, err := source.grabClipboard(action, class, protectClipboard)
+			copied.SourceAppID, copied.shortcut = appID, sel.shortcut
+			copied.uiaLocation, copied.uiaOrigin = sel.uiaLocation, sel.uiaOrigin
+			copied.EditBlocked = sel.EditBlocked
+			if err == nil && captureTarget {
+				copied.Replacement = source.replacement(action, copied, editSelection{})
+			}
+			return copied, err
+		}
 		var down, up cursorShape
-		if gesture != nil && policy.needsSurface() && !policy.allowCustomCursor && sel.surface != surfaceObject {
+		if gesture != nil {
 			down, up = windowsCursors(gesture.downCursor, gesture.upCursor)
 		}
-		if err := policy.checkCopy(ctx, sel.surface, down, up); err != nil {
-			return Selection{}, err
-		}
-		copied, err := source.grabClipboard(ctx, class, protectClipboard)
-		if err == nil && capture != nil {
-			copied.uiaLocation, copied.uiaOrigin = sel.uiaLocation, sel.uiaOrigin
-			copied.uiaReplacementBlocked = sel.uiaReplacementBlocked
-			copied.Replacement = source.replacement(ctx, copied, editSelection{})
-			logSelection(ctx, "clipboard replacement pending=%t", copied.Replacement != nil)
-		}
-		copied.SourceAppID = appID
-		return copied, err
+		return policy.afterNativeMiss(ctx, sel, down, up, copyText)
 	}
 	return read, check
 }
@@ -129,6 +133,14 @@ func sameForeground(hwnd uintptr, pid uint32) bool {
 
 // Query the captured PID on the read worker, never in the input hook.
 func processExecutable(pid uint32) string {
+	path := processImagePath(pid)
+	if path == "" {
+		return ""
+	}
+	return filepath.Base(path)
+}
+
+func processImagePath(pid uint32) string {
 	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
 		return ""
@@ -139,11 +151,33 @@ func processExecutable(pid uint32) string {
 		size := n
 		err := windows.QueryFullProcessImageName(process, 0, &path[0], &size)
 		if err == nil {
-			return filepath.Base(windows.UTF16ToString(path[:size]))
+			return windows.UTF16ToString(path[:size])
 		}
 		if !errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) {
 			break
 		}
 	}
 	return ""
+}
+
+func processParent(pid uint32) uint32 {
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(process)
+	var info windows.PROCESS_BASIC_INFORMATION
+	if windows.NtQueryInformationProcess(process, windows.ProcessBasicInformation, unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil) != nil {
+		return 0
+	}
+	return uint32(info.InheritedFromUniqueProcessId)
+}
+
+func sameInstallDirectory(host, editor string) bool {
+	return filepath.IsAbs(host) && filepath.IsAbs(editor) && strings.EqualFold(filepath.Dir(host), filepath.Dir(editor))
+}
+
+func editorChild(host, editor uint32) bool {
+	return host != 0 && editor != 0 && host != editor && processParent(editor) == host &&
+		sameInstallDirectory(processImagePath(host), processImagePath(editor))
 }

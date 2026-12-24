@@ -7,29 +7,6 @@ import (
 	"unicode/utf16"
 )
 
-func TestEditPasteChecksOnlySelectedRange(t *testing.T) {
-	// Updating the suffix of a field used to invalidate a still-selected word.
-	before := editSelection{start: 3, end: 7, text: "word"}
-	current := before
-	current.digest[0]++
-	if !before.matchesPaste(current, "word") {
-		t.Fatal("unrelated edit blocked paste")
-	}
-	if before.matchesPaste(current, "else") {
-		t.Fatal("accepted a different source")
-	}
-	current.text = "else"
-	if before.matchesPaste(current, "word") {
-		t.Fatal("accepted changed text")
-	}
-	current = before
-	current.start++
-	current.end++
-	if before.matchesPaste(current, "word") {
-		t.Fatal("accepted a moved selection")
-	}
-}
-
 func TestReadEditRange(t *testing.T) {
 	// UIA can miss a real Edit selection. EM_GETSEL counts UTF-16 units,
 	// and a selection can change during the separate text read.
@@ -147,7 +124,7 @@ func TestWindowsNativeSelectionFallback(t *testing.T) {
 		{name: "uia timeout", uiaErr: errUIATimeout},
 		{name: "uia busy", uiaErr: errUIASkipped},
 		{name: "captured range", uia: Selection{uiaOrigin: make(chan uiaLocation, 1)}},
-		{name: "legacy editor", uia: Selection{uiaReplacementBlocked: true}, uiaErr: ErrNoSelection, wantVia: "msaa"},
+		{name: "legacy editor", uia: Selection{EditBlocked: true}, uiaErr: ErrNoSelection, wantVia: "msaa"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			edited, queried := false, false
@@ -167,7 +144,7 @@ func TestWindowsNativeSelectionFallback(t *testing.T) {
 			if (tc.wantErr != nil || tc.wantVia == "uia") && edited {
 				t.Fatal("unexpected Edit read")
 			}
-			if got.uiaOrigin != tc.uia.uiaOrigin || got.uiaReplacementBlocked != tc.uia.uiaReplacementBlocked {
+			if got.uiaOrigin != tc.uia.uiaOrigin || got.EditBlocked != tc.uia.EditBlocked {
 				t.Fatal("lost UIA replacement restrictions")
 			}
 		})
@@ -176,11 +153,11 @@ func TestWindowsNativeSelectionFallback(t *testing.T) {
 
 func TestWindowsNativeObjectVeto(t *testing.T) {
 	// A custom editor may report a document in UIA but selected child
-	// objects in MSAA. The more specific object result must veto copy.
+	// objects in MSAA. The more specific object result must veto deferred actions.
 	sel, _, err := finishWindowsNative(t.Context(), Selection{surface: surfaceText}, errUIAEmpty, nil,
 		func(context.Context) (Selection, error) { return Selection{surface: surfaceObject}, nil }, nil)
-	if err != nil || !errors.Is(normalSelection.checkCopy(t.Context(), sel.surface, cursorText, cursorText), ErrNoSelection) {
-		t.Fatalf("legacy object allowed automatic copy: %+v, %v", sel, err)
+	if err != nil || normalSelection.canDefer(sel.surface, cursorText, cursorText) {
+		t.Fatalf("legacy object allowed deferred actions: %+v, %v", sel, err)
 	}
 }
 
@@ -212,7 +189,7 @@ func TestAccessibleRangeCancellation(t *testing.T) {
 
 func TestMSAAInitialFocus(t *testing.T) {
 	// VS Code can return a node from accFocus without the focused flag.
-	// Treating that first sample as focus loss blocked guarded copy.
+	// Treating that first sample as focus loss blocked deferred actions.
 	for _, tc := range []struct {
 		name     string
 		flags    int32
@@ -220,8 +197,8 @@ func TestMSAAInitialFocus(t *testing.T) {
 		wantText string
 		wantErr  error
 	}{
-		{name: "missing focus flag allows guarded copy"},
-		{name: "object still blocks copy", object: true, wantErr: ErrNoSelection},
+		{name: "missing focus flag allows deferred actions"},
+		{name: "object still blocks deferred actions", object: true, wantErr: ErrNoSelection},
 		{name: "protected", flags: 0x20000000, wantErr: ErrProtectedSelection},
 		{name: "focused", flags: 0x4, wantText: "selected"},
 	} {
@@ -234,8 +211,8 @@ func TestMSAAInitialFocus(t *testing.T) {
 				}, func() bool { return tc.object })
 			}
 			sel, _, err := finishWindowsNative(t.Context(), Selection{}, errUIAPatternMissing, nil, readMSAA, nil)
-			if err == nil && sel.Text == "" {
-				err = normalSelection.checkCopy(t.Context(), sel.surface, cursorText, cursorText)
+			if err == nil && sel.Text == "" && !normalSelection.canDefer(sel.surface, cursorText, cursorText) {
+				err = ErrNoSelection
 			}
 			if !errors.Is(err, tc.wantErr) || sel.Text != tc.wantText {
 				t.Fatalf("text=%q err=%v, want %q, %v", sel.Text, err, tc.wantText, tc.wantErr)
@@ -304,5 +281,21 @@ func TestEditRejectsUnsupportedReplacement(t *testing.T) {
 	}
 	if checkEditLines("a\nb", true) != nil || checkEditLines("a", false) != nil || sel.checkEditLength(4, 2, 4) != nil {
 		t.Fatal("valid replacement rejected")
+	}
+}
+
+func TestPassiveEditCaret(t *testing.T) {
+	// An Edit caret used to offer replacement, then reject the same
+	// offsets after a Copy that could have returned the current line.
+	readEdit := func(ctx context.Context) (editSelection, error) {
+		sel, _, err := readEditRange(ctx, func() (uint32, uint32, bool) { return 0, 0, true }, nil)
+		return sel, err
+	}
+	for _, text := range []string{"", "native"} {
+		sel, _, err := finishWindowsNative(WithReplacement(t.Context()), Selection{surface: surfaceText}, errUIAEmpty, readEdit,
+			func(context.Context) (Selection, error) { return Selection{Text: text, Via: "msaa"}, nil }, nil)
+		if err != nil || sel.Text != text || normalSelection.canDefer(sel.surface, cursorText, cursorText) {
+			t.Fatalf("unexpected passive Edit result %+v, %v", sel, err)
+		}
 	}
 }

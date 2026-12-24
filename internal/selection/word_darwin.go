@@ -6,40 +6,69 @@ import (
 	"strings"
 )
 
+// Resolve the editor once, then reuse its range reader and source checks
+// when a deferred action or a translation returns to the document.
+type macEditor uint8
+
+const (
+	standardEditor macEditor = iota
+	wpsWriter
+	wpsSpreadsheet
+	wpsUnknown
+)
+
+func resolveMacEditor(ctx context.Context, appID string, window uintptr) macEditor {
+	if !strings.EqualFold(appID, macWPSBundle) {
+		return standardEditor
+	}
+	if window != 0 && setAXSelectionTimeout(ctx, window) == nil {
+		return macWPSDocument(window)
+	}
+	return wpsUnknown
+}
+
+// WPS can reuse the same process across documents. Even a manual
+// action must retain the captured window and focused element.
+func (editor macEditor) pinsDocument() bool {
+	return editor != standardEditor
+}
+
+func (editor macEditor) requiresSource(ctx context.Context) bool {
+	return automatic(ctx) || editor.pinsDocument()
+}
+
+func (editor macEditor) isCaret(role string) bool {
+	return editor == wpsWriter || editor == wpsUnknown || macControlSurface(role) == surfaceText
+}
+
 // Unknown and unsaved documents may be Writer drafts. A simulated Copy
 // dismisses Writer's formatting toolbar even when the clipboard is restored.
-func macWordDocument(window uintptr) bool {
+func macWPSDocument(window uintptr) macEditor {
 	name, code := axStringAttribute(window, "AXDocument")
 	if axAttributeMissing(code) || (code == 0 && name == "") {
 		name, _ = axStringAttribute(window, "AXTitle")
 	}
 	name, _ = strings.CutSuffix(strings.TrimSpace(name), " - WPS Office")
 	switch strings.ToLower(path.Ext(name)) {
-	case ".pdf", ".xls", ".xlsx", ".xlsm", ".et", ".ppt", ".pptx", ".pptm", ".dps":
-		return false
+	case ".xls", ".xlsx", ".xlsm", ".xlsb", ".et", ".ett":
+		return wpsSpreadsheet
+	case ".pdf", ".ppt", ".pptx", ".pptm", ".dps":
+		return standardEditor
+	case ".doc", ".docx", ".docm", ".wps", ".wpt", ".rtf", ".txt":
+		return wpsWriter
 	}
-	return true
+	return wpsUnknown
 }
 
-func macWordGesture(surface selectionSurface, down, up cursorShape) bool {
-	switch surface {
-	case surfaceText:
-		return true
-	case surfaceUnknown:
-		// Writer can draw its own I-beam. An arrow alone is also used to
-		// select document objects and drag the window.
-		return down == cursorText || up == cursorText || (down != cursorArrow && up != cursorArrow)
-	}
-	return false
-}
-
-// WPS Writer focuses an AXSplitGroup while its document has selected
-// text. The split container's empty range is not a caret in the document.
-// Keep genuine editor carets and nonempty ranges for write validation.
-func copyEditorRange(node uintptr, writer bool) (uintptr, axTextRange) {
+// WPS reports an empty range on the container even during a text drag.
+// Ignore only that placeholder, preserving real carets and nonempty ranges.
+func (editor macEditor) copyRange(node uintptr) (uintptr, axTextRange) {
 	value, span := copyAXSelectedRange(node)
-	if writer && value != 0 && span.length == 0 {
-		if role, code := axStringAttribute(node, "AXRole"); code == 0 && role == "AXSplitGroup" {
+	if value != 0 && span.length == 0 && editor != standardEditor {
+		role, code := axStringAttribute(node, "AXRole")
+		// Unsaved titles are localized, so accept either WPS container.
+		if code == 0 && (role == "AXSplitGroup" && (editor == wpsWriter || editor == wpsUnknown) ||
+			role == "AXGroup" && (editor == wpsSpreadsheet || editor == wpsUnknown)) {
 			cfRelease(value)
 			return 0, axTextRange{}
 		}
@@ -47,50 +76,16 @@ func copyEditorRange(node uintptr, writer bool) (uintptr, axTextRange) {
 	return value, span
 }
 
-// Paste, a text action and dismissal compete for the same captured AX
-// references. The first action claims them with Replacement.take.
-func (target *macReplacementTarget) deferWordSelection(source macSource, deferred *DeferredSelection) *Replacement {
-	pending := &Replacement{
-		readOnly: target.readOnly,
-		release:  target.release,
-		// Paste already owns axAdmission and must never issue a Copy.
-		validatePaste: func(ctx context.Context) error {
-			_, err := target.currentSelection(ctx, source)
-			return err
-		},
+// WPS can expose the backing string without AXStringForRange.
+// Clone only the selected text so the result cannot retain the document.
+func (editor macEditor) rangeFallback(node uintptr, span axTextRange) string {
+	if editor != wpsWriter && editor != wpsUnknown {
+		return ""
 	}
-	copyText := deferred.Read
-	deferred.Read = func(ctx context.Context) (Selection, error) {
-		_, _, release := pending.take()
-		if release == nil {
-			return Selection{}, ErrSourceChanged
-		}
-		sel, err := target.readWordSelection(ctx, source, copyText)
-		if err != nil || sel.Text == "" {
-			release()
-			return sel, err
-		}
-		target.copied = sel.Via == "clipboard"
-		sel.Replacement = target.replacement(source, sel.Text)
-		return sel, nil
+	contents, code := axStringAttribute(node, "AXValue")
+	if code != 0 {
+		return ""
 	}
-	return pending
-}
-
-func (target *macReplacementTarget) readWordSelection(ctx context.Context, source macSource, copyText func(context.Context) (Selection, error)) (Selection, error) {
-	if err := axAdmission.acquire(ctx, 0); err != nil {
-		return Selection{}, err
-	}
-	current, err := target.currentSelection(ctx, source)
-	axAdmission.release()
-	if err != nil {
-		return Selection{}, err
-	}
-	if current.hasSpan {
-		target.span = current.span
-	}
-	if current.text != "" {
-		return Selection{Text: current.text, Via: "ax"}, nil
-	}
-	return copyText(ctx)
+	selected, _ := macAXValueRange(contents, span)
+	return strings.Clone(selected)
 }

@@ -150,6 +150,52 @@ func TestSelectionButtonGesture(t *testing.T) {
 	if !gesture.update(pointer(up, 2*time.Second, otherPoint)) {
 		t.Fatal("drag did not probe for selected text")
 	}
+	extend := pointer(down, 3*time.Second, point)
+	extend.Shift = true
+	gesture.update(extend)
+	if !gesture.update(pointer(up, 4*time.Second, point)) {
+		t.Fatal("Shift-click did not probe the extended range")
+	}
+}
+
+func TestToolbarDeferredCapabilities(t *testing.T) {
+	cfg := config.SelectionSettings{Actions: []config.SelectionAction{
+		{ID: config.SelectTranslate, Enabled: true}, {ID: config.SelectPaste, Enabled: true}, {ID: config.SelectReplace, Enabled: true},
+	}}
+	probe := selection.Selection{Deferred: &selection.DeferredSelection{Read: func(context.Context) (selection.Selection, error) {
+		t.Fatal("showing actions triggered a copy")
+		return selection.Selection{}, nil
+	}}}
+	if actions := visibleSelectionActions(cfg, probe); !slices.Contains(actions, config.SelectPaste) || !slices.Contains(actions, config.SelectReplace) {
+		t.Fatal(actions)
+	}
+	// A disabled application menu could hide Paste even on an editable target.
+	probe.ClipboardRestore = selection.ClipboardRestoreFailed
+	if actions := visibleSelectionActions(cfg, probe); slices.Contains(actions, config.SelectPaste) || !slices.Contains(actions, config.SelectReplace) {
+		t.Fatal(actions)
+	}
+	probe.ClipboardRestore = selection.ClipboardRestoreOK
+	probe.EditBlocked = true
+	if actions := visibleSelectionActions(cfg, probe); !slices.Equal(actions, []string{config.SelectTranslate}) {
+		t.Fatal(actions)
+	}
+}
+
+func TestReplacementRevokedByInput(t *testing.T) {
+	for _, kind := range []selection.SelectionPointerKind{selection.SelectionPointerSourceChanged, selection.SelectionPointerDown, selection.SelectionPointerCancel} {
+		var gate entryGate
+		task := gate.begin(true)
+		watch := &selectionButtonWatch{}
+		task.watchReplacement(watch)
+		watch.enqueue(make(chan selectionPointerInput, 1), selection.SelectionPointer{Kind: kind})
+		err := task.applyTranslation("old", "new", func(context.Context, string) error {
+			t.Fatal("wrote after losing the original selection")
+			return nil
+		})
+		if !errors.Is(err, selection.ErrSourceChanged) || !task.Valid() {
+			t.Fatalf("input %v: %v", kind, err)
+		}
+	}
 }
 
 func TestSelectionButtonDragCanFocusItsSource(t *testing.T) {
@@ -384,6 +430,43 @@ func TestDeferredSelectionSpeech(t *testing.T) {
 				if err != nil || plays != 1 || reads != 1 || got.Text != "selected" || !got.CanEdit() || got.SourceAppID != sel.SourceAppID {
 					t.Fatalf("after speech: selection=%+v err=%v plays=%d reads=%d", got, err, plays, reads)
 				}
+			}
+		})
+	}
+}
+
+// Once a click hides the toolbar, the next drag can reach the input hook
+// before the worker has read the original selection.
+func TestDeferredSelectionAfterToolbarClick(t *testing.T) {
+	for _, when := range []string{"unchanged", "queued", "reading"} {
+		t.Run(when, func(t *testing.T) {
+			var a application
+			watch := &selectionButtonWatch{}
+			a.selectionButton.watch = watch
+			input := make(chan selectionPointerInput, 4)
+			drag := func() { watch.enqueue(input, selection.SelectionPointer{Kind: selection.SelectionPointerDown}) }
+			reads := 0
+			sel := selection.Selection{Deferred: &selection.DeferredSelection{Read: func(context.Context) (selection.Selection, error) {
+				reads++
+				if when == "reading" {
+					drag()
+				}
+				return selection.Selection{Text: "selected"}, nil
+			}}}
+			a.selectionButton.pending = watch.confirmedSelection(0, sel, func(ctx context.Context) error { return ctx.Err() })
+			watch.enqueue(input, selection.SelectionPointer{Kind: selection.SelectionPointerDown})
+			watch.enqueue(input, selection.SelectionPointer{Kind: selection.SelectionPointerUp})
+			pending := a.takeButtonSelection(config.SelectTranslate)
+			if when == "queued" {
+				drag()
+			}
+			got, err := pending.grab(t.Context())
+			if when == "unchanged" {
+				if err != nil || got.Text != "selected" || reads != 1 {
+					t.Fatalf("toolbar click canceled its own read: %+v, %v, reads=%d", got, err, reads)
+				}
+			} else if !errors.Is(err, selection.ErrSourceChanged) || got.Text != "" || (when == "queued" && reads != 0) {
+				t.Fatalf("new gesture returned %+v, %v, reads=%d", got, err, reads)
 			}
 		})
 	}

@@ -10,27 +10,24 @@ import (
 )
 
 type editSelection struct {
+	caret      bool
 	start, end uint32
 	text       string
 	digest     [sha256.Size]byte
-}
-
-// Explicit Paste only replaces the selection. A background update elsewhere
-// in the field must not invalidate it like a delayed translation write.
-func (sel editSelection) matchesPaste(current editSelection, original string) bool {
-	return sel.start == current.start && sel.end == current.end &&
-		sel.text == current.text && sameWindowsText(sel.text, original)
 }
 
 // EM_GETSEL and WM_GETTEXT are separate calls. Only use a nonempty range
 // that still refers to the same UTF-16 offsets after reading the field.
 func readEditRange(ctx context.Context, offsets func() (uint32, uint32, bool), read func() []uint16) (editSelection, []uint16, error) {
 	start, end, ok := offsets()
-	if ok && start == end && automatic(ctx) {
-		return editSelection{}, nil, ErrNoSelection
-	}
-	if !ok || start >= end {
+	if !ok || start > end {
 		return editSelection{}, nil, nil
+	}
+	if start == end {
+		if automatic(ctx) {
+			return editSelection{}, nil, ErrNoSelection
+		}
+		return editSelection{caret: true}, nil, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return editSelection{}, nil, err
@@ -156,6 +153,11 @@ func finishWindowsNative(ctx context.Context, sel Selection, uiaErr error,
 		if err != nil {
 			return Selection{}, editSelection{}, err
 		}
+		// A passive grab can still find native text through another
+		// reader, but a known Edit caret must not offer delayed Copy.
+		if native.caret && sel.surface != surfaceObject {
+			sel.surface = surfaceCaret
+		}
 		if native.text != "" {
 			sel.Text, sel.Via = native.text, "edit"
 			logSelection(ctx, "edit hit=range")
@@ -185,7 +187,12 @@ func finishWindowsNative(ctx context.Context, sel Selection, uiaErr error,
 type nativeRangeReader func(context.Context) (Selection, error)
 
 func (sel *Selection) readDocumentRange(ctx context.Context, read nativeRangeReader) error {
-	if read == nil || sel.Text != "" || sel.surface == surfaceObject || sel.uiaOrigin != nil || sel.uiaLocation.editor != "" {
+	if read == nil || sel.Text != "" || sel.uiaOrigin != nil || sel.uiaLocation.editor != "" {
+		return nil
+	}
+	// A document can still report an old text range while a row is selected.
+	switch sel.surface {
+	case surfaceObject, surfaceContainer, surfaceProbeFailed:
 		return nil
 	}
 	selected, err := read(ctx)
@@ -197,7 +204,7 @@ func (sel *Selection) readDocumentRange(ctx context.Context, read nativeRangeRea
 		return err
 	}
 	sel.Text, sel.Via, sel.rangeStart = selected.Text, selected.Via, selected.rangeStart
-	sel.uiaReplacementBlocked = sel.uiaReplacementBlocked || selected.uiaReplacementBlocked
+	sel.EditBlocked = sel.EditBlocked || selected.EditBlocked
 	return nil
 }
 

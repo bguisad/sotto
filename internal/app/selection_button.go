@@ -174,6 +174,7 @@ func (b *selectionButton) cancelExpiry() {
 func (b *selectionButton) shutdown() {
 	b.dismiss()
 	if b.watch != nil {
+		b.watch.version.Add(1)
 		b.watch.stop()
 		b.watch = nil
 	}
@@ -222,10 +223,9 @@ func (a *application) handleSelectionPointer(watch *selectionButtonWatch, event 
 	b.cancel = cancel
 	cfg := a.settings()
 	read, checkSource := selection.PreparePassive(cfg.Selection.ProtectClipboard, down, release, cfg.Selection.AppFilter.AllowsApp)
-	switch {
-	case cfg.Selection.Enabled(config.SelectReplace) || cfg.Selection.Enabled(config.SelectPaste):
-		ctx = selection.WithToolbarReplacement(ctx)
-	case !cfg.Translation.IsMinimal() && cfg.Selection.Enabled(config.SelectTranslate):
+	// Paste dispatches the source shortcut and needs no replacement range.
+	if cfg.Selection.Enabled(config.SelectReplace) ||
+		(!cfg.Translation.IsMinimal() && cfg.Selection.Enabled(config.SelectTranslate)) {
 		ctx = selection.WithReplacement(ctx)
 	}
 	go func() {
@@ -270,7 +270,7 @@ func readSelectionForButton(ctx context.Context, read func(context.Context) (sel
 		sel.Replacement.Close()
 		return selection.Selection{}, false
 	}
-	if sel.Deferred == nil && selectionText(sel.Text) == "" {
+	if sel.Deferred == nil && !hasSelectionText(sel.Text) {
 		sel.Replacement.Close()
 		return selection.Selection{}, false
 	}
@@ -466,16 +466,20 @@ func (g *selectionButtonGesture) update(event selection.SelectionPointer) bool {
 	if event.Kind != selection.SelectionPointerUp || g.down.At.IsZero() {
 		return false
 	}
-	from := g.down.Point
+	from, extend := g.down.Point, g.down.Shift
 	g.down = selection.SelectionPointer{}
-	if !selectionButtonNear(from, event.Point, 5) {
+	if extend || !selectionButtonNear(from, event.Point, 5) {
 		g.lastTap = selection.SelectionPointer{}
 		return true
 	}
 	previous := g.lastTap
 	g.lastTap = event
 	gap := event.At.Sub(previous.At)
-	return gap > 0 && gap <= 500*time.Millisecond && selectionButtonNear(previous.Point, event.Point, 5)
+	interval := event.ClickInterval
+	if interval <= 0 {
+		interval = 500 * time.Millisecond
+	}
+	return gap > 0 && gap <= interval && selectionButtonNear(previous.Point, event.Point, 5)
 }
 
 func selectionButtonNear(a, b mygo.Point, distance int) bool {

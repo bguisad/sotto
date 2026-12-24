@@ -87,7 +87,7 @@ func grabUIA(ctx context.Context) (Selection, error) {
 func grabUIAFrom(ctx context.Context, pid uint32, capture chan Selection, policy selectionPolicy) (Selection, error) {
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	return uia.grab(ctx, pid, capture, func(selected func(string, string)) (Selection, error) {
+	return uia.grab(ctx, pid, policy, capture, func(selected publishUIAText) (Selection, error) {
 		return onSelectionMTA(func() (Selection, error) { return readUIAFocus(workerCtx, pid, selected, nil, capture, policy) })
 	})
 }
@@ -103,7 +103,7 @@ type uiaReplacementRead struct {
 func readUIAReplacement(ctx context.Context, pid uint32, read uiaReplacementRead) (Selection, error) {
 	return uia.tryRead(ctx, func() (Selection, error) {
 		return onSelectionMTA(func() (Selection, error) {
-			return readUIAFocus(ctx, pid, func(string, string) {}, &read, nil, explicitSelection)
+			return readUIAFocus(ctx, pid, nil, &read, nil, explicitSelection)
 		})
 	})
 }
@@ -121,7 +121,7 @@ func onSelectionMTA(read func() (Selection, error)) (Selection, error) {
 	return read()
 }
 
-func readUIAFocus(ctx context.Context, pid uint32, selected func(string, string), replacement *uiaReplacementRead, capture chan<- Selection, policy selectionPolicy) (result Selection, readErr error) {
+func readUIAFocus(ctx context.Context, pid uint32, selected publishUIAText, replacement *uiaReplacementRead, capture chan<- Selection, policy selectionPolicy) (result Selection, readErr error) {
 	if err := ctx.Err(); err != nil {
 		return Selection{}, err
 	}
@@ -144,7 +144,7 @@ func readUIAFocus(ctx context.Context, pid uint32, selected func(string, string)
 		// Keep the provider on the MTA thread. An ancestor may supply real
 		// text even when focus is on an image or a list item.
 		defer func() {
-			if result.Text == "" && result.uiaOrigin == nil && ctx.Err() == nil && !errors.Is(readErr, ErrProtectedSelection) {
+			if result.Text == "" && result.surface == surfaceUnknown && result.uiaOrigin == nil && ctx.Err() == nil && !errors.Is(readErr, ErrProtectedSelection) {
 				result.surface = uiaFocusedSurface(elem)
 			}
 		}()
@@ -157,7 +157,7 @@ func readUIAFocus(ctx context.Context, pid uint32, selected func(string, string)
 		if err := ctx.Err(); err != nil {
 			return Selection{}, err
 		}
-		sel, err := uiaElementSelection(ctx, node, func(text string) { selected(text, hit) }, replacement, capture)
+		sel, err := uiaElementSelection(ctx, node, func(sel Selection) { selected(sel, hit) }, replacement, capture)
 		if replacement != nil && missingUIARange(sel, err) {
 			return Selection{}, errTrySelectionParent
 		}
@@ -203,20 +203,30 @@ func uiaFocusedSurface(elem unsafe.Pointer) selectionSurface {
 	if comCall(elem, vtblElementGetControlType, uintptr(unsafe.Pointer(&role))) != nil {
 		return surfaceUnknown
 	}
-	if surface := windowsControlSurface(role); surface != surfaceUnknown {
+	surface := windowsControlSurface(role)
+	if surface != surfaceUnknown && surface != surfaceContainer {
 		return surface
 	}
 	// Custom controls can expose an object selection without a text pattern.
 	var item unsafe.Pointer
-	if comCall(elem, vtblElementGetCurrentPatternAs, uiaSelectionItemPatternID,
-		uintptr(unsafe.Pointer(iidISelectionItemPattern)), uintptr(unsafe.Pointer(&item))) == nil && item != nil {
-		defer comCall(item, vtblRelease)
-		var selected int32
-		if comCall(item, vtblSelectionItemIsSelected, uintptr(unsafe.Pointer(&selected))) == nil && selected != 0 {
-			return surfaceObject
-		}
+	err := comCall(elem, vtblElementGetCurrentPatternAs, uiaSelectionItemPatternID,
+		uintptr(unsafe.Pointer(iidISelectionItemPattern)), uintptr(unsafe.Pointer(&item)))
+	if err != nil && surface == surfaceContainer {
+		// A failed row probe cannot rule out an object selection.
+		return surfaceProbeFailed
 	}
-	return surfaceUnknown
+	if err != nil || item == nil {
+		return surface
+	}
+	defer comCall(item, vtblRelease)
+	var selected int32
+	if err := comCall(item, vtblSelectionItemIsSelected, uintptr(unsafe.Pointer(&selected))); err != nil {
+		return surfaceProbeFailed
+	}
+	if selected != 0 {
+		return surfaceObject
+	}
+	return surface
 }
 
 // A published range belongs to the selected provider even if its position
@@ -227,7 +237,20 @@ func missingUIARange(sel Selection, err error) bool {
 
 func uiaOwnedBy(elem unsafe.Pointer, pid uint32) bool {
 	var owner int32
-	return pid != 0 && comCall(elem, vtblElementGetProcessID, uintptr(unsafe.Pointer(&owner))) == nil && uint32(owner) == pid
+	if pid == 0 || comCall(elem, vtblElementGetProcessID, uintptr(unsafe.Pointer(&owner))) != nil || owner <= 0 {
+		return false
+	}
+	if uint32(owner) == pid {
+		return true
+	}
+	window, foreground, _ := foregroundWindow()
+	if foreground != pid {
+		return false
+	}
+	thread, _ := windowThread(window)
+	focus := threadFocus(thread)
+	_, focusedPID := windowThread(focus)
+	return focusedPID == uint32(owner) && windowContains(window, focus) || editorChild(pid, uint32(owner))
 }
 
 func uiaSelectionParent(walker, node unsafe.Pointer, pid uint32) unsafe.Pointer {
@@ -244,7 +267,7 @@ func uiaSelectionParent(walker, node unsafe.Pointer, pid uint32) unsafe.Pointer 
 	return nil
 }
 
-func uiaElementSelection(ctx context.Context, elem unsafe.Pointer, selected func(string), replacement *uiaReplacementRead, capture chan<- Selection) (Selection, error) {
+func uiaElementSelection(ctx context.Context, elem unsafe.Pointer, selected func(Selection), replacement *uiaReplacementRead, capture chan<- Selection) (Selection, error) {
 	var password int32
 	if err := comCall(elem, vtblElementGetIsPassword, uintptr(unsafe.Pointer(&password))); err != nil {
 		return Selection{}, errUIAMiss
@@ -302,7 +325,7 @@ func uiaElementSelection(ctx context.Context, elem unsafe.Pointer, selected func
 				comCall(r, vtblRelease)
 				return Selection{}, ErrSourceChanged
 			}
-			if compared && order == 0 && automatic(ctx) {
+			if compared && order == 0 && (automatic(ctx) || captureFallback) {
 				comCall(r, vtblRelease)
 				if replacement != nil {
 					return Selection{}, ErrSourceChanged
@@ -312,15 +335,19 @@ func uiaElementSelection(ctx context.Context, elem unsafe.Pointer, selected func
 			if compared && order < 0 {
 				if uiaReplacementBlocked(elem, r) {
 					comCall(r, vtblRelease)
-					return Selection{uiaReplacementBlocked: true}, ErrNoSelection
+					return Selection{EditBlocked: true}, ErrNoSelection
 				}
 				if capture != nil {
 					// A single writable range commits the grab to this provider.
 					// Copy may now overlap reading its endpoints and text digest.
-					sel.surface = surfaceText
+					sel.surface = surfaceTextRange
 					sel.publishUIARange(capture)
 				}
-				sel.uiaLocation = uiaRangeLocation(elem, pattern, r, true)
+				// Paste and speech still need caret and read-only evidence,
+				// but only a replacement needs the document offsets and digest.
+				if capture == nil || wantsReplacement(ctx) {
+					sel.uiaLocation = uiaRangeLocation(elem, pattern, r, true)
+				}
 				if capture != nil || sel.uiaLocation.editor != "" {
 					sel.Text = text
 					comCall(r, vtblRelease)
@@ -328,23 +355,30 @@ func uiaElementSelection(ctx context.Context, elem unsafe.Pointer, selected func
 				}
 			}
 		}
-		if ok && strings.TrimSpace(text) != "" {
+		hasText := ok && strings.TrimSpace(text) != ""
+		if ok && text != "" && !hasText && capture != nil {
+			comCall(r, vtblRelease)
+			return Selection{surface: surfaceCaret}, ErrNoSelection
+		}
+		if hasText {
 			sel.Text = text
 			if replacement != nil {
 				if uiaReplacementBlocked(elem, r) {
 					comCall(r, vtblRelease)
-					return Selection{uiaReplacementBlocked: true}, ErrNoSelection
+					return Selection{EditBlocked: true}, ErrNoSelection
 				}
 				sel.uiaLocation = uiaRangeLocation(elem, pattern, r, false)
 			} else {
-				selected(text)
+				sel.EditBlocked = length != 1
+				selected(sel)
+				if capture != nil && !sel.EditBlocked && uiaReplacementBlocked(elem, r) {
+					sel.EditBlocked = true
+					selected(sel)
+				}
 				sel.Rect, sel.HasRect = rangeFirstRect(r)
-				if capture != nil {
-					sel.uiaReplacementBlocked = length != 1 || uiaReplacementBlocked(elem, r)
-					if !sel.uiaReplacementBlocked {
-						sel.publishUIARange(capture)
-						sel.uiaLocation = uiaRangeLocation(elem, pattern, r, false)
-					}
+				if capture != nil && !sel.EditBlocked && wantsReplacement(ctx) {
+					sel.publishUIARange(capture)
+					sel.uiaLocation = uiaRangeLocation(elem, pattern, r, false)
 				}
 			}
 		}

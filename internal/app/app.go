@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/updater"
@@ -356,6 +357,9 @@ func (a *application) startEntryWithSelection(action string, grab func(context.C
 		a.bubbles.HideTransient()
 		go a.bubbles.ShowTask(a.settings(), "input", "", nil, bubble.TaskStatus{}, task.Valid, nil)
 	case "selection", "translateReplace":
+		if action == "translateReplace" {
+			task.watchReplacement(a.selectionButton.watch)
+		}
 		if grab == nil {
 			cfg := a.settings()
 			grab = selection.Prepare(cfg.Hotkeys.Get(action), cfg.Selection.ProtectClipboard)
@@ -387,16 +391,18 @@ func (a *application) beginEntry(action string) *entryTask {
 
 const selectionReadTimeout = 5 * time.Second
 
-func selectionText(text string) string {
-	// Selection text is not OCR: preserve tabs, paragraph spacing and joiners.
-	text = strings.TrimPrefix(text, "\ufeff")
-	if strings.TrimSpace(text) == "" {
-		return ""
-	}
-	return strings.ReplaceAll(text, "\r\n", "\n")
+// Object-only selections have no translatable text. Stop at the first
+// real character without normalizing the entire document for the toolbar.
+func hasSelectionText(text string) bool {
+	return strings.IndexFunc(strings.TrimPrefix(text, "\ufeff"), func(r rune) bool {
+		return r != '\ufffc' && !unicode.IsSpace(r)
+	}) >= 0
 }
 
 func (a *application) grabSelection(task *entryTask, grab func(context.Context) (selection.Selection, error)) {
+	if task.stopWriteWatch != nil {
+		defer mygo.RunOnMain(task.stopWriteWatch)
+	}
 	ctx, cancel := context.WithTimeout(task.Context(), selectionReadTimeout)
 	if !task.minimal {
 		ctx = selection.WithReplacement(ctx)
@@ -425,10 +431,6 @@ func (a *application) grabSelection(task *entryTask, grab func(context.Context) 
 			return
 		}
 		target := task.automaticTarget(sel)
-		if task.action == "translateReplace" && target == nil {
-			a.showMinimalEntryError(task, source, "当前位置无法替换选中文字")
-			return
-		}
 		// A button can carry a manual target into minimal mode after a settings change.
 		if target == nil && sel.Replacement != nil {
 			sel.Replacement.Close()
@@ -442,15 +444,8 @@ func (a *application) grabSelection(task *entryTask, grab func(context.Context) 
 		translated := a.runMinimalTask(jobCtx, task, source, func(ctx context.Context, progress func(string)) translate.Result {
 			return a.minimalTranslation(ctx, text, progress)
 		})
-		if target != nil {
-			if err := task.applyTranslation(sel.Text, translated, func(ctx context.Context, text string) error {
-				return target.Apply(ctx, text, a.settings().Selection.ProtectClipboard)
-			}); err != nil && task.Valid() {
-				log.Printf("replace selection: %v", err)
-				if message := selection.AutomaticReplacementMessage(err); message != "" {
-					a.showMinimalEntryError(task, source, message)
-				}
-			}
+		if task.action == "translateReplace" {
+			a.replaceTranslation(task, source, target, sel.Text, translated)
 		}
 		return
 	}
@@ -469,7 +464,10 @@ func (a *application) grabSelection(task *entryTask, grab func(context.Context) 
 
 // Keep successful translations free of clipboard diagnostics.
 func selectionContent(sel selection.Selection, err error, minimal bool, services config.ServiceSettings) (text string, status bubble.TaskStatus) {
-	text = selectionText(sel.Text)
+	if hasSelectionText(sel.Text) {
+		// Keep embedded objects, indentation and paragraph spacing for polish.
+		text = strings.ReplaceAll(strings.TrimPrefix(sel.Text, "\ufeff"), "\r\n", "\n")
+	}
 	if minimal || !usesOriginalText(services, "") {
 		text = strings.TrimSpace(text)
 	}

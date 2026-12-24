@@ -15,27 +15,31 @@ func TestMacWordCopyPolicy(t *testing.T) {
 	if err := loadAX(); err != nil {
 		t.Fatal(err)
 	}
-	attribute := axAttribute
-	t.Cleanup(func() { axAttribute = attribute })
+	attribute, timeout := axAttribute, axTimeout
+	t.Cleanup(func() { axAttribute, axTimeout = attribute, timeout })
+	axTimeout = func(uintptr, float32) int32 { return 0 }
 	for _, tc := range []struct {
 		name, document, title, native, want string
 		shortcut                            bool
+		editor                              macEditor
 	}{
-		{name: "Writer native", document: "file:///draft.docx", native: "word", want: "word"},
-		{name: "Writer miss", document: "file:///draft.docx", title: "other.pdf"},
-		{name: "unsaved", title: "文档1 - WPS Office"},
-		{name: "unknown tab"},
-		{name: "PDF", document: "file:///draft.PDF", want: "copy"},
-		{name: "presentation", title: "slides.pptx - WPS Office", want: "copy"},
-		{name: "spreadsheet", document: "file:///sheet.xlsx", want: "copy"},
+		{name: "Writer native", editor: wpsWriter, document: "file:///draft.docx", native: "word", want: "word"},
+		{name: "Writer miss", editor: wpsWriter, document: "file:///draft.docx", title: "other.pdf"},
+		{name: "unsaved", editor: wpsUnknown, title: "文档1 - WPS Office"},
+		{name: "unknown tab", editor: wpsUnknown},
+		{name: "PDF", document: "file:///draft.PDF"},
+		{name: "presentation", title: "slides.pptx - WPS Office"},
+		{name: "spreadsheet", document: "file:///sheet.xlsx", editor: wpsSpreadsheet},
+		{name: "workbook title", title: "sample.ET - WPS Office", editor: wpsSpreadsheet},
+		{name: "localized draft", title: "Classeur1", editor: wpsUnknown},
 		{name: "manual shortcut", shortcut: true, want: "copy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gesture := &pointerGesture{downCursor: cursorText}
+			gesture := &pointerGesture{downCursor: cursorCustom, upCursor: cursorArrow}
 			if tc.shortcut {
 				gesture = nil
 			}
-			policy, _, err := gesture.sourcePolicy(t.Context(), func() string { return "com.kingsoft.wpsoffice.mac" })
+			policy, appID, err := gesture.sourcePolicy(t.Context(), func() string { return "com.kingsoft.wpsoffice.mac" })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -50,14 +54,18 @@ func TestMacWordCopyPolicy(t *testing.T) {
 				*value = cfRetainAX(uintptr(macnative.String(name)))
 				return 0
 			}
-			read := func(_ context.Context, p *selectionPolicy) (Selection, error) {
-				if p.deferCopy {
-					macnative.Pool(func() { p.deferCopy = macWordDocument(1) })
-				}
+			read := func(ctx context.Context) (Selection, error) {
+				// Document type affects AX reading, not the application cursor policy.
+				macnative.Pool(func() {
+					editor := resolveMacEditor(ctx, appID, 1)
+					if editor != tc.editor {
+						t.Errorf("unexpected document handling for %s", tc.name)
+					}
+				})
 				if tc.native != "" {
 					return Selection{Text: tc.native}, nil
 				}
-				return Selection{surface: surfaceText}, ErrNoSelection
+				return Selection{surface: surfaceUnknown}, ErrNoSelection
 			}
 			got, err := readMacSelection(t.Context(), policy, gesture, func(ctx context.Context) error { return ctx.Err() }, func() error { return nil }, read, func(context.Context) (Selection, error) {
 				return Selection{Text: "copy"}, nil
@@ -79,7 +87,7 @@ func TestMacWordDeferredGesture(t *testing.T) {
 	}{
 		{surfaceText, cursorArrow, true},
 		{surfaceUnknown, cursorText, true},
-		{surfaceUnknown, cursorOther, true},
+		{surfaceUnknown, cursorCustom, true},
 		{surfaceUnknown, cursorUnknown, true},
 		{surfaceUnknown, cursorArrow, false},
 		{surfaceCaret, cursorText, false},
@@ -89,7 +97,7 @@ func TestMacWordDeferredGesture(t *testing.T) {
 		gesture := &pointerGesture{downCursor: tc.cursor, upCursor: tc.cursor}
 		got, err := readMacSelection(t.Context(), policyForApp("com.kingsoft.wpsoffice.mac"), gesture,
 			func(ctx context.Context) error { return ctx.Err() }, func() error { return nil },
-			func(context.Context, *selectionPolicy) (Selection, error) {
+			func(context.Context) (Selection, error) {
 				return Selection{surface: tc.surface}, ErrNoSelection
 			},
 			func(context.Context) (Selection, error) { t.Fatal("sent Copy before a click"); return Selection{}, nil })
@@ -102,43 +110,14 @@ func TestMacWordDeferredGesture(t *testing.T) {
 func TestMacWordDeferredSource(t *testing.T) {
 	// A deferred click must not switch editors just because the PID is unchanged.
 	ctx := t.Context()
-	target := macReplacementTarget{writer: true, window: 1, focus: 2}
+	target := macReplacementTarget{editor: wpsWriter, window: 1, focus: 2}
 	if target.matchesWindow(ctx, 0, axNoValue) || target.matchesFocus(ctx, 0, axNoValue) {
 		t.Fatal("lost the captured document or control")
 	}
 	span := axTextRange{location: 4, length: 3}
 	for _, current := range []macAXSelection{{}, {hasSpan: true}, {hasSpan: true, span: axTextRange{8, 3}}} {
-		if current.matchesRange(span, true) {
+		if current.matchesRange(span) {
 			t.Fatalf("accepted changed selection %+v", current)
 		}
-	}
-}
-
-func TestMacWordDismissBeforeRead(t *testing.T) {
-	// Dismissal can race a scheduled text action. Only one path owns AX.
-	if err := loadAX(); err != nil {
-		t.Fatal(err)
-	}
-	release := cfRelease
-	t.Cleanup(func() { cfRelease = release })
-	released := 0
-	cfRelease = func(node uintptr) { released++ }
-	for _, dismiss := range []bool{true, false} {
-		target := macReplacementTarget{writer: true, focus: 1, window: 2}
-		deferred := &DeferredSelection{Read: func(context.Context) (Selection, error) { t.Fatal("copied after dismissal"); return Selection{}, nil }}
-		pending := target.deferWordSelection(macSource{}, deferred)
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		if dismiss {
-			pending.Close()
-		}
-		if _, err := deferred.Read(ctx); !errors.Is(err, ErrSourceChanged) && !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
-		}
-		pending.Close()
-		if released != 2 {
-			t.Fatalf("released %d objects", released)
-		}
-		released = 0
 	}
 }

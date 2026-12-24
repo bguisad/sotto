@@ -26,6 +26,79 @@ func TestLateMinimalOverlayCannotReplaceNewerPresentation(t *testing.T) {
 	}
 }
 
+func TestUnappliedTranslationCopy(t *testing.T) {
+	closed := false
+	const translation = "第一行译文\n第二行译文\n第三行译文\n第四行译文\n第五行译文\n第六行译文\n第七行译文"
+	view := resultView{text: translation, failure: "选区已变化，未替换原文", limit: size{320, 150},
+		measure: func() {}, dismiss: func() { closed = true }, focus: func() {},
+		cursor: func() mygo.Point { return mygo.Point{} }, position: func() mygo.Point { return mygo.Point{} }}
+	tester := ui.NewTester(view.render, 320, 150)
+	tester.SetClipboard("previous")
+	tester.Frame()
+	tester.Frame()
+	tester.Advance(time.Second)
+	if tester.Clipboard() != "previous" || closed {
+		t.Fatal("showing a failed write changed the clipboard or dismissed the translation")
+	}
+	if !tester.HasText(view.failure) || tester.HasText(translation) {
+		t.Fatal("the overlay should show the failure instead of the translation")
+	}
+	if err := tester.Click(view.failure); err != nil || closed || tester.Clipboard() != "previous" {
+		t.Fatalf("clicking the failure must not copy or dismiss: %v", err)
+	}
+	if err := tester.Click("复制译文"); err != nil || tester.Clipboard() != translation || !closed {
+		t.Fatalf("copy: %v, clipboard=%q, closed=%t", err, tester.Clipboard(), closed)
+	}
+}
+
+func TestUnappliedTranslationLargeText(t *testing.T) {
+	// A wrapped failure must leave the full copy action accessible at maximum zoom.
+	const translation = "第一行\n第二行"
+	closed := false
+	v := resultView{text: translation, failure: "无法安全备份剪贴板，已取消操作",
+		limit: size{280, 150}, bodyFontSize: 24, measuring: true,
+		measure: func() {}, dismiss: func() { closed = true }}
+	tt := ui.NewTester(v.render, v.limit.width, v.limit.height)
+	tt.SetDark(true)
+	tt.SetClipboard("previous")
+	tt.Frame()
+	if tt.HasText(copyLabel) || tt.Clipboard() != "previous" {
+		t.Fatal("copy action exposed during measurement")
+	}
+	v.measuring = false
+	tt.Frame()
+	tt.Advance(time.Second)
+	if err := tt.Click(copyLabel); err != nil || !closed || tt.Clipboard() != translation {
+		t.Fatalf("copy after wrapping: %v, clipboard=%q, closed=%t", err, tt.Clipboard(), closed)
+	}
+}
+
+func TestFailureHoverRestartsDismissal(t *testing.T) {
+	// The copy button must remain usable even if the original timeout fires.
+	closed := 0
+	v := resultView{text: "translation", failure: "选区已变化，未替换原文",
+		limit: size{320, 150}, measure: func() {}, dismissAfter: 2 * time.Second, dismiss: func() { closed++ }}
+	tt := ui.NewTester(v.render, 320, 150)
+	tt.Frame()
+	tt.Advance(time.Second)
+	tt.Move(30, 18)
+	tt.Advance(4 * time.Second)
+	tt.Move(float32(v.bounds.Width-40), 18)
+	tt.Advance(4 * time.Second)
+	if closed != 0 {
+		t.Fatal("dismissed while hovering over the message or copy action")
+	}
+	tt.Move(310, 120)
+	tt.Advance(2*time.Second - time.Millisecond)
+	if closed != 0 {
+		t.Fatal("did not grant a full interval after leaving")
+	}
+	tt.Advance(time.Millisecond)
+	if closed != 1 {
+		t.Fatalf("dismissed %d times, want once", closed)
+	}
+}
+
 func TestResultDismissesAfterVisibleCompletion(t *testing.T) {
 	// A slow translation or a hidden window must not consume the error's display time.
 	const message = "原选区已变化，请重新划词"

@@ -7,8 +7,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-// A gesture can offer deferred actions in Writer, but never authorizes
-// automatic copy on a drawing surface or an object selection.
+// A gesture can offer deferred actions without issuing a clipboard shortcut.
 type pointerGesture struct {
 	allowApp             func(string) bool
 	downCursor, upCursor cursorSample
@@ -21,28 +20,33 @@ const (
 	cursorUnknown cursorShape = iota
 	cursorText
 	cursorArrow
-	cursorOther
+	cursorCustom
+	cursorCrosshair
+	cursorManipulation
 )
 
 type selectionSurface uint8
 
 const (
-	surfaceUnknown selectionSurface = iota
-	surfaceText
+	surfaceUnknown   selectionSurface = iota
+	surfaceText                       // A text control alone does not prove a selection.
+	surfaceTextRange                  // A native provider confirmed a nonempty range.
+	surfaceContainer
 	surfaceCaret
 	surfaceObject
 	surfaceProbeFailed
 )
 
-// The zero value allows guarded copy after a native miss. Keep the reason
-// for a restriction so diagnostics identify which safeguard stopped a gesture.
+// The zero value permits deferred actions for gestures with text evidence.
 type selectionPolicy struct {
-	explicit          bool
-	skipReason        string
-	nativeOnlyReason  string
-	allowCustomCursor bool
-	deferCopy         bool
+	explicit            bool
+	skipReason          string
+	nativeOnlyReason    string
+	allowDocumentCursor bool
+	allowUnknownCursor  bool
 }
+
+const macWPSBundle = "com.kingsoft.wpsoffice.mac"
 
 var (
 	normalSelection   selectionPolicy
@@ -71,10 +75,10 @@ func policyForApp(id string) selectionPolicy {
 	case "photoshop.exe", "illustrator.exe", "blender.exe", "acad.exe",
 		"com.adobe.photoshop", "com.adobe.illustrator", "org.blenderfoundation.blender":
 		return selectionPolicy{nativeOnlyReason: "design_app"}
-	case "com.kingsoft.wpsoffice.mac":
-		return selectionPolicy{deferCopy: true}
-	case "acrobat.exe", "acrord32.exe", "wps.exe", "cajviewer.exe":
-		return selectionPolicy{allowCustomCursor: true}
+	case macWPSBundle, "wps.exe":
+		return selectionPolicy{allowDocumentCursor: true, allowUnknownCursor: true}
+	case "acrobat.exe", "acrord32.exe", "cajviewer.exe":
+		return selectionPolicy{allowDocumentCursor: true}
 	}
 	return normalSelection
 }
@@ -111,63 +115,70 @@ func (policy selectionPolicy) skipRead(ctx context.Context) bool {
 	return true
 }
 
-// Both guarded copy and deferred toolbar actions need to reject objects.
+// Only gestures eligible for deferred actions need an extra object probe.
 func (policy selectionPolicy) needsSurface() bool {
 	return !policy.explicit && policy.skipReason == "" && policy.nativeOnlyReason == ""
 }
 
-func (policy selectionPolicy) checkCopy(ctx context.Context, surface selectionSurface, down, up cursorShape) error {
-	if err := ctx.Err(); err != nil {
-		return err
+func (policy selectionPolicy) canDefer(surface selectionSurface, down, up cursorShape) bool {
+	if !policy.needsSurface() {
+		return false
 	}
-	// Copy can return a whole line at a caret or a text label for a selected object.
-	if automatic(ctx) && (surface == surfaceCaret || surface == surfaceObject) {
-		return ErrNoSelection
+	switch surface {
+	case surfaceObject, surfaceCaret, surfaceProbeFailed:
+		return false
+	case surfaceTextRange:
+		return true
+	case surfaceContainer:
+		// A file drag can cross a text field at either end.
+		return down == cursorText && up == cursorText
 	}
-	if skip := policy.copyReason(surface, down, up); skip != "" {
-		logSelection(ctx, "fallback=skipped reason=%s", skip)
-		return ErrNoSelection
+	// Resizing or panning can leave a text control focused. A drag
+	// starting in text may legitimately end on a resize handle.
+	if down == cursorManipulation {
+		return false
 	}
-	logSelection(ctx, "fallback=clipboard")
-	return nil
+	if surface == surfaceText || down == cursorText || up == cursorText {
+		return true
+	}
+	if up == cursorManipulation {
+		return false
+	}
+	if down == cursorCrosshair || up == cursorCrosshair {
+		return policy.allowDocumentCursor
+	}
+	// A custom I-beam may turn into an arrow outside the editor.
+	// Starting on an arrow is weaker evidence than ending on one.
+	if down == cursorCustom || up == cursorCustom {
+		return down != cursorArrow || policy.allowDocumentCursor
+	}
+	return policy.allowUnknownCursor && down == cursorUnknown && up == cursorUnknown
 }
 
-// Run only after a native miss. Preserve native text in design tools and
-// explicit shortcuts even when a drag usually selects objects.
-func (policy selectionPolicy) copyReason(surface selectionSurface, down, up cursorShape) string {
+// Only explicit shortcuts may simulate Copy during the initial read.
+// A gesture keeps the source metadata until a text action requests a read.
+func (policy selectionPolicy) afterNativeMiss(ctx context.Context, sel Selection, down, up cursorShape,
+	copyText func(context.Context) (Selection, error),
+) (Selection, error) {
+	if err := ctx.Err(); err != nil {
+		return Selection{}, err
+	}
 	if policy.explicit {
-		return ""
+		// Copy at a caret can return a whole line, or a label for an object.
+		if automatic(ctx) && (sel.surface == surfaceCaret || sel.surface == surfaceObject) {
+			return Selection{}, ErrNoSelection
+		}
+		logSelection(ctx, "fallback=clipboard")
+		return copyText(ctx)
 	}
-	if policy.skipReason != "" {
-		return policy.skipReason
+	if sel.CopyUnavailable || !policy.canDefer(sel.surface, down, up) {
+		if policy.nativeOnlyReason != "" {
+			logSelection(ctx, "fallback=skipped reason=%s", policy.nativeOnlyReason)
+		}
+		return Selection{}, ErrNoSelection
 	}
-	if policy.nativeOnlyReason != "" {
-		return policy.nativeOnlyReason
-	}
-	if policy.deferCopy {
-		return "deferred"
-	}
-	if surface == surfaceObject {
-		return "object_selection"
-	}
-	if surface == surfaceProbeFailed {
-		return "surface_probe_failed"
-	}
-	// Document viewers can use a custom text selection cursor.
-	if policy.allowCustomCursor || down == cursorText || up == cursorText {
-		return ""
-	}
-	if up == cursorUnknown {
-		up = down
-	}
-	if up == cursorOther {
-		return "custom_cursor"
-	}
-	if up == cursorArrow && surface != surfaceText {
-		return "non_text_cursor"
-	}
-	// An unavailable system cursor alone is not evidence of an object selection.
-	return ""
+	sel.Deferred = &DeferredSelection{Read: copyText}
+	return sel, nil
 }
 
 // UIAutomationClient.h control type IDs. An unknown provider may still
@@ -176,10 +187,10 @@ func windowsControlSurface(role int32) selectionSurface {
 	switch role {
 	case 50004, 50020, 50030: // Edit, Text, Document
 		return surfaceText
-	case 50000, 50002, 50006, 50011, 50013: // Button, CheckBox, Image, MenuItem, RadioButton
+	case 50000, 50002, 50006, 50011, 50013, 50019: // Button, CheckBox, Image, MenuItem, RadioButton, TabItem
 		return surfaceObject
-	case 50007, 50019, 50024, 50029: // ListItem, TabItem, TreeItem, DataItem
-		return surfaceObject
+	case 50007, 50024, 50029: // ListItem, TreeItem, DataItem
+		return surfaceContainer
 	}
 	return surfaceUnknown
 }
@@ -188,8 +199,10 @@ func macControlSurface(role string) selectionSurface {
 	switch role {
 	case "AXTextField", "AXTextArea", "AXStaticText", "AXWebArea":
 		return surfaceText
-	case "AXButton", "AXCheckBox", "AXImage", "AXMenuItem", "AXRadioButton", "AXRow", "AXCell", "AXSlider", "AXScrollBar", "AXOutline", "AXList":
+	case "AXButton", "AXCheckBox", "AXImage", "AXMenuItem", "AXRadioButton", "AXSlider", "AXScrollBar":
 		return surfaceObject
+	case "AXRow", "AXCell", "AXOutline", "AXList":
+		return surfaceContainer
 	}
 	return surfaceUnknown
 }

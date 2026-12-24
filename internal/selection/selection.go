@@ -36,10 +36,12 @@ const (
 // SelectionPointer reports an input edge without consuming the original event.
 // Point uses the same platform coordinates as PrimaryPress.
 type SelectionPointer struct {
-	cursor cursorSample
-	Kind   SelectionPointerKind
-	At     time.Time
-	Point  mygo.Point
+	cursor        cursorSample
+	Shift         bool
+	ClickInterval time.Duration
+	Kind          SelectionPointerKind
+	At            time.Time
+	Point         mygo.Point
 }
 
 // WindowHasFocus includes owned popups that can hold focus after the window
@@ -54,6 +56,10 @@ type DeferredSelection struct {
 	Read func(context.Context) (Selection, error)
 }
 
+type shortcutTarget struct {
+	check func(context.Context, bool) error
+}
+
 // Selection is what a grab found. Rect is the selection's on-screen
 // bounds, when the path could see them, for placing the bubble.
 type Selection struct {
@@ -62,16 +68,17 @@ type Selection struct {
 	Rect        Rect
 	HasRect     bool
 	// Via is the path that produced it: "uia", "edit", "msaa", "nativeom", "ax", "clipboard", or "stdin".
-	Via                   string
-	ClipboardRestore      ClipboardRestoreState
-	CopyUnavailable       bool // The source has no safe native copy shortcut.
-	Replacement           *Replacement
-	Deferred              *DeferredSelection
-	surface               selectionSurface
-	uiaReplacementBlocked bool
-	uiaOrigin             chan uiaLocation
-	uiaLocation           uiaLocation
-	rangeStart            int32 // UTF-16 offset of a single native text range.
+	Via              string
+	ClipboardRestore ClipboardRestoreState
+	CopyUnavailable  bool // The source has no safe native copy shortcut.
+	EditBlocked      bool // Only a known restriction hides edit actions.
+	shortcut         *shortcutTarget
+	Replacement      *Replacement
+	Deferred         *DeferredSelection
+	surface          selectionSurface
+	uiaOrigin        chan uiaLocation
+	uiaLocation      uiaLocation
+	rangeStart       int32 // UTF-16 offset of a single native text range.
 }
 
 // The errors Grab reports.
@@ -175,8 +182,8 @@ func Prepare(shortcut string, protectClipboard bool) func(context.Context) (Sele
 	return read
 }
 
-// PreparePassive never prompts for permission or simulates copy in known
-// remote desktop clients. Keep the release point in native screen coordinates.
+// PreparePassive probes native text without prompting or simulating Copy.
+// Only a later text action may run the returned deferred read.
 func PreparePassive(protectClipboard bool, down, up SelectionPointer, allowApp func(string) bool) (read func(context.Context) (Selection, error), check func(context.Context) error) {
 	return prepare("", protectClipboard, &pointerGesture{allowApp: allowApp, downCursor: down.cursor, upCursor: up.cursor, release: up.Point})
 }

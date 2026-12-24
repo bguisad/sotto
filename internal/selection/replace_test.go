@@ -225,7 +225,7 @@ func TestWindowsPasteCanConfirmWithoutUIARange(t *testing.T) {
 		{name: "matching text only", current: Selection{Text: "original\ntext"}},
 		{name: "changed text", current: Selection{Text: "edited"}, wantErr: ErrSourceChanged},
 		{name: "alternate provider", current: Selection{Text: original.Text, uiaLocation: uiaLocation{editor: "document", offset: 12}}, wantErr: ErrSourceChanged},
-		{name: "read-only", current: Selection{uiaReplacementBlocked: true}, wantErr: ErrSourceChanged},
+		{name: "read-only", current: Selection{EditBlocked: true}, wantErr: ErrSourceChanged},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			needsCopy, err := confirmWindowsPasteSelection(original, tc.current)
@@ -291,11 +291,16 @@ func TestAutomaticReplacementCopyFallback(t *testing.T) {
 	// Some editors copy the current line even after the selection collapses.
 	auto := WithAutomaticReplacement(t.Context())
 	manual := WithReplacement(t.Context())
-	if !wantsReplacement(auto) || explicitSelection.checkCopy(auto, surfaceUnknown, cursorUnknown, cursorUnknown) != nil {
+	copySelection := func(ctx context.Context, surface selectionSurface) error {
+		_, err := explicitSelection.afterNativeMiss(ctx, Selection{surface: surface}, cursorUnknown, cursorUnknown,
+			func(context.Context) (Selection, error) { return Selection{Text: "line"}, nil })
+		return err
+	}
+	if !wantsReplacement(auto) || copySelection(auto, surfaceUnknown) != nil {
 		t.Fatal("missing native support should allow copy")
 	}
 	for _, surface := range []selectionSurface{surfaceCaret, surfaceObject} {
-		if !errors.Is(explicitSelection.checkCopy(auto, surface, cursorUnknown, cursorUnknown), ErrNoSelection) {
+		if !errors.Is(copySelection(auto, surface), ErrNoSelection) {
 			t.Fatalf("attempted to replace a non-text selection: %v", surface)
 		}
 	}
@@ -306,11 +311,11 @@ func TestAutomaticReplacementCopyFallback(t *testing.T) {
 	if _, err := verifyWindowsPasteSelection(auto, copied, Selection{Text: "other"}, nil); !errors.Is(err, ErrSourceChanged) {
 		t.Fatalf("changed selection = %v", err)
 	}
-	if err := explicitSelection.checkCopy(manual, surfaceUnknown, cursorUnknown, cursorUnknown); err != nil {
+	if err := copySelection(manual, surfaceObject); err != nil {
 		t.Fatal(err)
 	}
 	original := Selection{Text: "line", Via: "uia"}
-	if copy, err := verifyWindowsPasteSelection(manual, original, Selection{}, nil); !copy || err != nil {
+	if copy, err := verifyWindowsPasteSelection(manual, original, Selection{}, nil); copy || !errors.Is(err, ErrSourceChanged) {
 		t.Fatalf("manual fallback = %t, %v", copy, err)
 	}
 	if copy, err := verifyWindowsPasteSelection(auto, original, Selection{}, nil); copy || !errors.Is(err, ErrSourceChanged) {
@@ -322,6 +327,29 @@ func TestAutomaticReplacementCopyFallback(t *testing.T) {
 	original.uiaLocation.editor = "editor"
 	if _, err := verifyWindowsPasteSelection(auto, original, Selection{Text: original.Text}, nil); !errors.Is(err, ErrSourceChanged) {
 		t.Fatalf("lost editor identity = %v", err)
+	}
+}
+
+func TestClipboardOnlyEditorRecheck(t *testing.T) {
+	ctx := WithAutomaticReplacement(t.Context())
+	original := Selection{Via: "clipboard", Text: "hello"}
+	editor := Selection{}
+	if copyAgain, err := verifyWindowsPasteSelection(ctx, original, editor, nil); !copyAgain || err != nil {
+		t.Fatalf("expected a verification copy, got %v, %v", copyAgain, err)
+	}
+	for _, current := range []Selection{{surface: surfaceCaret}, {surface: surfaceObject}, {Text: "other"}, {EditBlocked: true}} {
+		if retry, err := verifyWindowsPasteSelection(ctx, original, current, nil); retry || !errors.Is(err, ErrSourceChanged) {
+			t.Fatalf("conflicting evidence: retry=%v err=%v", retry, err)
+		}
+	}
+	original.uiaOrigin = make(chan uiaLocation, 1)
+	if retry, err := verifyWindowsPasteSelection(ctx, original, editor, nil); retry || !errors.Is(err, ErrSourceChanged) {
+		t.Fatal("pending native range was treated as a clipboard-only target")
+	}
+	original.uiaOrigin = nil
+	original.uiaLocation.editor = "original"
+	if retry, err := verifyWindowsPasteSelection(ctx, original, editor, nil); retry || !errors.Is(err, ErrSourceChanged) {
+		t.Fatal("lost editor identity was ignored")
 	}
 }
 
@@ -347,23 +375,21 @@ func TestAutomaticReplacementRechecksIA2(t *testing.T) {
 	}
 }
 
-func TestToolbarPasteRejectsChangedSelection(t *testing.T) {
-	// A clipboard shortcut must not write to a different range or reuse an old target.
-	released := 0
-	sel := Selection{Replacement: &Replacement{validatePaste: func(ctx context.Context) error {
-		if !automatic(ctx) {
-			t.Fatal("missing strict selection check")
-		}
-		return ErrSourceChanged
-	}, release: func() { released++ }}}
+func TestReadOnlyTargetHidesEditing(t *testing.T) {
+	// Having readable text must not override the target's read-only state.
+	sel := Selection{Text: "readable", Replacement: &Replacement{readOnly: true}}
+	if sel.CanEdit() || sel.OffersEditing() || sel.CanPaste() {
+		t.Fatal("read-only target offered editing")
+	}
+}
+
+func TestToolbarPasteRejectsChangedSource(t *testing.T) {
+	sel := Selection{Text: "word", shortcut: &shortcutTarget{check: func(context.Context, bool) error { return ErrSourceChanged }}}
 	check := func(ctx context.Context) error { return ctx.Err() }
 	for range 2 {
 		if err := sel.runClipboardShortcut(t.Context(), true, check, nil, func() (bool, error) { t.Fatal("dispatched stale paste"); return false, nil }); !errors.Is(err, ErrSourceChanged) {
 			t.Fatal(err)
 		}
-	}
-	if released != 1 {
-		t.Fatal(released)
 	}
 }
 
@@ -413,60 +439,6 @@ func TestReplacementRejectedBeforeWrite(t *testing.T) {
 	}
 }
 
-func TestToolbarPasteIA2Fallback(t *testing.T) {
-	// IA2-only editors return a missing UIA pattern on both capture and paste.
-	ctx := WithAutomaticReplacement(t.Context())
-	original := Selection{Via: "msaa", Text: "word", rangeStart: 4}
-	current := original
-	read := func(context.Context) (Selection, error) { return current, nil }
-	if err := validateWindowsShortcut(ctx, original, Selection{}, errUIAPatternMissing, read); err != nil {
-		t.Fatal(err)
-	}
-	for _, err := range []error{
-		ErrSourceChanged, ErrProtectedSelection, ErrNoSelection, errUIATimeout, errUIAMiss,
-		errors.Join(errUIAPatternMissing, ErrProtectedSelection),
-	} {
-		if got := validateWindowsShortcut(ctx, original, Selection{}, err, read); !errors.Is(got, err) {
-			t.Fatalf("overrode %v with %v", err, got)
-		}
-	}
-	current.rangeStart++
-	if err := validateWindowsShortcut(ctx, original, Selection{}, errUIAPatternMissing, read); !errors.Is(err, ErrSourceChanged) {
-		t.Fatal("accepted a moved IA2 selection")
-	}
-}
-
-func TestToolbarPasteClipboardEditor(t *testing.T) {
-	// Sublime may expose neither a native range nor a clipboard owner.
-	ctx := WithAutomaticReplacement(t.Context())
-	original := Selection{Text: "word", Via: "clipboard"}
-	for _, readErr := range []error{nil, errUIAPatternMissing, errUIAEmpty} {
-		if err := validateWindowsShortcut(ctx, original, Selection{}, readErr, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, readErr := range []error{errUIAMiss, errUIATimeout, ErrProtectedSelection, ErrSourceChanged} {
-		if err := validateWindowsShortcut(ctx, original, Selection{}, readErr, nil); !errors.Is(err, readErr) {
-			t.Fatalf("ignored %v", readErr)
-		}
-	}
-	for _, current := range []Selection{{Text: "different"}, {uiaReplacementBlocked: true}} {
-		if err := validateWindowsShortcut(ctx, original, current, nil, nil); !errors.Is(err, ErrSourceChanged) {
-			t.Fatal("accepted conflicting selection evidence")
-		}
-	}
-	// UIA can publish the existence of a range before its location arrives.
-	original.uiaOrigin = make(chan uiaLocation, 1)
-	if err := validateWindowsShortcut(ctx, original, Selection{}, nil, nil); !errors.Is(err, ErrSourceChanged) {
-		t.Fatal("treated a pending native range as a clipboard-only selection")
-	}
-	original.uiaOrigin = nil
-	original.uiaLocation.editor = "editor"
-	if err := validateWindowsShortcut(ctx, original, Selection{}, nil, nil); !errors.Is(err, ErrSourceChanged) {
-		t.Fatal("lost the original native range")
-	}
-}
-
 func TestToolbarClipboardDispatch(t *testing.T) {
 	// Focus can change while a native provider is verifying the range.
 	for _, tc := range []struct {
@@ -488,27 +460,28 @@ func TestToolbarClipboardDispatch(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				changed := false
-				sent, released := 0, 0
-				sel := Selection{ClipboardRestore: tc.restore, Replacement: &Replacement{
-					readOnly: tc.readOnly,
-					validatePaste: func(context.Context) error {
-						changed = tc.changed
-						if tc.canceled {
-							cancel()
-						}
-						return nil
-					},
-					release: func() { released++ },
-				}}
+				sent := 0
+				sel := Selection{ClipboardRestore: tc.restore, Deferred: &DeferredSelection{Read: func(context.Context) (Selection, error) {
+					t.Fatal("immediate action attempted to copy the selection")
+					return Selection{}, nil
+				}}, shortcut: &shortcutTarget{check: func(context.Context, bool) error {
+					changed = tc.changed
+					if tc.canceled {
+						cancel()
+					}
+					return nil
+				}}}
+				if tc.readOnly {
+					sel.EditBlocked = true
+				}
 				err := sel.runClipboardShortcut(ctx, tc.paste, func(ctx context.Context) error {
 					if changed {
 						return ErrSourceChanged
 					}
 					return ctx.Err()
 				}, func() uint32 { return uint32(sent) }, func() (bool, error) { sent++; return true, nil })
-				sel.Replacement.Close()
-				if released != 1 || !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && sent != 1) || (tc.wantErr != nil && sent != 0) {
-					t.Fatalf("sent %d, released %d, err %v", sent, released, err)
+				if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && sent != 1) || (tc.wantErr != nil && sent != 0) {
+					t.Fatalf("sent %d, err %v", sent, err)
 				}
 			})
 		})
@@ -537,8 +510,7 @@ func TestToolbarClipboardDelayedConsumption(t *testing.T) {
 				board.Store(1)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				sel := Selection{Replacement: &Replacement{validatePaste: func(context.Context) error { return nil }}}
-				defer sel.Replacement.Close()
+				sel := Selection{Text: "word"}
 				snapshot := make(chan uint32, 1)
 				consumed := make(chan uint32, 1)
 				send := func() (bool, error) {
