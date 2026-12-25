@@ -32,7 +32,7 @@ type Provider struct {
 
 func (Provider) Definition() service.ServiceDefinition {
 	return service.ServiceDefinition{
-		ID: "youdao", Name: "有道",
+		ID: "youdao", Name: "有道", Languages: &langcode.Youdao,
 		Credentials: service.CredentialFields{
 			{Name: "appkey", Label: "应用 ID", Placeholder: "控制台 appKey"},
 			{Name: "secret", Label: "应用密钥", Placeholder: "控制台密钥"},
@@ -46,15 +46,9 @@ func (y Provider) Translate(ctx context.Context, req service.Request, conn servi
 	if !y.Definition().Credentials.Complete(conn.Credentials.Get) {
 		return service.Result{}, service.ErrNotConfigured
 	}
-	target, ok := langcode.Youdao(req.TargetLang)
+	from, target, ok := langcode.Youdao.Resolve(req.SourceLang, req.TargetLang)
 	if !ok {
-		return service.Result{}, service.UnsupportedLanguage("有道", req.TargetLang)
-	}
-	from := "auto"
-	if req.SourceLang != "" && req.SourceLang != "auto" {
-		if src, ok := langcode.Youdao(req.SourceLang); ok {
-			from = src
-		}
+		return service.Result{}, service.ErrUnsupportedDirection
 	}
 	now := y.now()
 	salt := strconv.FormatInt(now.UnixNano(), 36)
@@ -132,6 +126,8 @@ func youdaoSign(appKey, q, salt, curtime, secret string) string {
 // get their own error.
 func youdaoError(code string) error {
 	switch code {
+	case "102":
+		return service.ErrUnsupportedDirection
 	case "103", "108", "110", "111":
 		return service.ErrAuth
 	case "112":

@@ -163,15 +163,16 @@ type bubbleHeightMeasurement struct {
 }
 
 type bubbleCard struct {
-	speechLang string
-	Mode       config.PromptMode
-	Dictionary *translate.DictionaryEntry
-	MDict      []translate.MDictHit
-	Waiting    bool // manual service without a request
-	Loading    bool
-	Streaming  bool
-	Text       string
-	Err        string
+	skippedDirection bool
+	speechLang       string
+	Mode             config.PromptMode
+	Dictionary       *translate.DictionaryEntry
+	MDict            []translate.MDictHit
+	Waiting          bool // manual service without a request
+	Loading          bool
+	Streaming        bool
+	Text             string
+	Err              string
 }
 
 // bubbleView owns the native UI state for one bubble window on the UI thread.
@@ -303,7 +304,8 @@ func (v *bubbleView) applyState(st BubbleState, focus bool) {
 	v.cards = make(map[string]*bubbleCard)
 	v.serviceReqIDs = make(map[string]string)
 	if st.ReqID != "" && v.submittedText != "" {
-		v.prepareCards(st.ReqID)
+		// The app may flip the saved target after inspecting the selection.
+		v.prepareCards(st.ReqID, "")
 	}
 
 	// A fast recognition can complete before the first frame focuses the editor.
@@ -378,7 +380,12 @@ func (v *bubbleView) stopRenderedRun(nextRevision int64) {
 func (v *bubbleView) applyMeta(meta RunMetaMsg) {
 	if meta.ReqID != v.reqID {
 		for svc, reqID := range v.serviceReqIDs {
-			if reqID == meta.ReqID && !slices.Contains(meta.Services, svc) {
+			if reqID != meta.ReqID || slices.Contains(meta.Services, svc) {
+				continue
+			}
+			if slices.Contains(meta.Skipped, svc) {
+				v.cards[svc] = &bubbleCard{skippedDirection: true}
+			} else {
 				v.cards[svc] = &bubbleCard{Err: "该服务当前不可用，请检查设置"}
 			}
 		}
@@ -403,9 +410,13 @@ func (v *bubbleView) applyMeta(meta RunMetaMsg) {
 		for _, svc := range meta.Services {
 			v.runServices[svc] = true
 			v.serviceReqIDs[svc] = meta.ReqID
-			if card := v.cards[svc]; card != nil && card.Waiting {
+			if card := v.cards[svc]; card == nil || card.Waiting {
 				v.setPendingCard(svc)
 			}
+		}
+		for _, svc := range meta.Skipped {
+			v.runServices[svc] = true
+			v.cards[svc] = &bubbleCard{skippedDirection: true}
 		}
 		for _, svc := range meta.Manual {
 			v.runServices[svc] = true
@@ -436,6 +447,10 @@ func (v *bubbleView) applyResult(msg TranslationUpdateMsg) {
 		if v.detected == "" {
 			v.detected = msg.DetectedLang
 		}
+	}
+	if msg.SkippedDirection {
+		v.cards[msg.Service] = &bubbleCard{skippedDirection: true}
+		return
 	}
 	prev := v.cards[msg.Service]
 	card := &bubbleCard{Mode: msg.Mode, Text: msg.Text, Streaming: msg.Streaming, Dictionary: msg.Dictionary}
@@ -548,7 +563,7 @@ func (v *bubbleView) showingServices() []string {
 	nonEnglishSource := v.sourceLang == "auto" && v.detected != "" && v.detected != "en"
 	for _, name := range enabled {
 		card := v.cards[name]
-		if card == nil || (card.Dictionary != nil && nonEnglishSource && !v.settings.Services.IsManual(name)) {
+		if card == nil || card.skippedDirection || (card.Dictionary != nil && nonEnglishSource && !v.settings.Services.IsManual(name)) {
 			continue
 		}
 		out = append(out, name)
@@ -567,11 +582,23 @@ func (v *bubbleView) canSwapLanguages() bool {
 	return v.resultTargetLang() != "auto" && (v.sourceLang != "auto" || v.detected != "")
 }
 
-func (v *bubbleView) prepareCards(reqID string) {
+func (v *bubbleView) prepareCards(reqID, target string) {
+	// While the target is unresolved, only show a skeleton if every possible
+	// target is allowed. The plan adds any remaining cards after resolution.
+	targets := languages.List
+	if target != "" && target != "auto" {
+		targets = []string{target}
+	}
 	running, waiting := v.settings.Services.RunIDs("")
 	for _, svc := range running {
-		v.setPendingCard(svc)
 		v.serviceReqIDs[svc] = reqID
+		def := config.TranslationDefinition(svc)
+		if def.Languages != nil && v.settings.Services.PromptFor(svc).Mode == config.Translate {
+			if slices.ContainsFunc(targets, func(to string) bool { return !def.CanTranslate(v.sourceLang, to) }) {
+				continue
+			}
+		}
+		v.setPendingCard(svc)
 	}
 	for _, svc := range waiting {
 		v.setManualCard(svc)
@@ -645,7 +672,7 @@ func (v *bubbleView) StartRun(text string, service string) {
 		v.detected = ""
 		v.cards = make(map[string]*bubbleCard)
 		v.serviceReqIDs = make(map[string]string)
-		v.prepareCards(nextReqID)
+		v.prepareCards(nextReqID, target)
 	} else {
 		target = v.resultTargetLang()
 		v.retryService = service
@@ -1322,10 +1349,19 @@ func (v *bubbleView) renderLanguageMenu(c *ui.Context, p bubblePalette, source b
 func (v *bubbleView) renderResults(c *ui.Context, p bubblePalette) bool {
 	showing := v.showingServices()
 	if len(showing) == 0 {
-		if v.phase == "" && v.submittedText != "" && len(v.enabledServices()) == 0 {
+		enabled := v.enabledServices()
+		skipped := slices.ContainsFunc(enabled, func(id string) bool {
+			card := v.cards[id]
+			return card != nil && card.skippedDirection
+		})
+		if v.phase == "" && v.submittedText != "" && (skipped || len(enabled) == 0) {
+			message := "没有可用的翻译服务"
+			if skipped {
+				message = translate.NoSupportedDirection
+			}
 			ui.Box(c.Key("results-divider")).Height(1).Background(p.pill.Alpha(0.75))
 			ui.Row(c).Padding(12, 0).Gap(12).Wrap().Center().Children(func() {
-				ui.Text(c, "没有可用的翻译服务").FontSize(12).TextColor(p.muted)
+				ui.Text(c, message).FontSize(12).TextColor(p.muted)
 				v.renderLinkButton(c, p, "配置翻译服务", v.actions.openServiceSettings)
 			})
 		}

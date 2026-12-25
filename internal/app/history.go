@@ -19,8 +19,10 @@ import (
 	"sotto/internal/design"
 	"sotto/internal/dictionary/mdict"
 	"sotto/internal/history"
+	"sotto/internal/keys"
 	"sotto/internal/platform"
 	"sotto/internal/selection"
+	"sotto/internal/service"
 	"sotto/internal/translate"
 	"sotto/internal/ui/history"
 	"sotto/internal/usermessage"
@@ -343,22 +345,29 @@ func (a *application) retranslateHistory(ctx context.Context, selected history.E
 		return historyview.RetryResult{}, err
 	}
 	defer record.Done()
-	credentials, err := a.translationCredentials(ctx, &cfg, provider)
+	// The saved pair is fixed, so reject unsupported retries before reading secrets.
+	if task.Mode == config.Translate && !config.TranslationDefinition(provider).CanTranslate(entry.SourceLang, entry.TargetLang) {
+		return historyview.RetryResult{}, errors.New(translate.UserMessage(service.ErrUnsupportedDirection))
+	}
+	credentials, err := a.translationCredentials(ctx, &cfg, func() []string {
+		if !cfg.Services.IsEnabled(provider) {
+			return nil
+		}
+		return keys.ForServices(provider)
+	})
 	if err != nil {
 		return historyview.RetryResult{}, errors.New(translate.UserMessage(err))
 	}
-	// Settings may have changed while the worker was waiting for credentials.
 	if !a.settings().Services.IsEnabled(provider) || !cfg.Services.IsEnabled(provider) {
 		return historyview.RetryResult{}, errors.New("请在设置里启用此翻译源后重试")
 	}
-	// Resolve the saved task against the latest credential-paired options.
+	// Resolve the saved task once against the settings paired with its credentials.
 	cfg.Services = cfg.Services.Clone()
 	cfg.Services.Find(provider).Prompt.Mode = task.Mode
 	request, err := prepareHistoryRequest(entry, provider, cfg, a.mdict)
 	if err != nil {
 		return historyview.RetryResult{}, err
 	}
-
 	var final translate.Result
 	translate.Run(ctx, cfg, credentials, a.mdict, request, func(result translate.Result) {
 		if !result.Streaming {

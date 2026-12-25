@@ -42,7 +42,7 @@ func TestStreamingLongTextMergesProgressAndErrors(t *testing.T) {
 		cfg := config.Default()
 		cfg.Services = config.ServiceSettings{{ID: "google", Provider: "google", Enabled: true}}
 		var res Result
-		RunWith(context.Background(), []service.Translator{s}, cfg, nil, Request{Text: strings.Repeat("字", maxChunkRunes+1)}, func(r Result) {
+		RunWith(context.Background(), []service.Translator{s}, cfg, nil, Request{TargetLang: "zh-HANS", Text: strings.Repeat("字", maxChunkRunes+1)}, func(r Result) {
 			if r.Streaming {
 				got = append(got, r.Text)
 			}
@@ -107,5 +107,23 @@ func TestCustomModeStream(t *testing.T) {
 		if res.Service != "openai" || res.Mode != config.Custom || res.Text != "  'x'\n" || res.Err != "" {
 			t.Fatalf("custom: %+v, text=%q", res, res.Text)
 		}
+	}
+}
+
+type rejectedStream struct{ fakeTranslator }
+
+func (rejectedStream) Stream(_ context.Context, _ service.Request, _ service.Connection, emit func(Result)) (Result, error) {
+	emit(Result{Text: "已有译文"})
+	return Result{}, service.ErrUnsupportedDirection
+}
+
+func TestDirectionPreservesStream(t *testing.T) {
+	// A terminal rejection must not hide text already accepted from the stream.
+	cfg := config.Default()
+	cfg.Services = cfg.Services.WithEnabled("google")
+	var final Result
+	RunWith(t.Context(), []service.Translator{rejectedStream{fakeTranslator{name: "google"}}}, cfg, nil, Request{Text: "hello", TargetLang: "zh-HANS"}, func(r Result) { final = r })
+	if final.Text != "已有译文" || final.Err == "" || final.UnsupportedDirection || final.Streaming {
+		t.Fatalf("final=%+v", final)
 	}
 }
