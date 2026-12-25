@@ -7,7 +7,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"sotto/internal/config"
-	"sotto/internal/design"
 	"sotto/internal/hotkey"
 )
 
@@ -29,9 +28,9 @@ func (v *View) renderHotkeys(c *ui.Context, p settingsPalette) {
 	}
 
 	renderSettingsHeading(c, p, "快捷键", "点击组合键开始录制，按 Esc 取消，设置成功后立即生效，失败时保留原快捷键", settingsPageTitleSize)
-	ui.Column(c).FillWidth().Gap(settingsSectionGap).Children(func() {
-		ui.Column(c).FillWidth().Radius(design.CardRadius).Background(p.card).Border(1, p.border).Children(func() {
-			for i, item := range settingsHotkeys {
+	renderGroup := func(title string, items []hotkeyItem) {
+		renderSettingsSection(c, p, title, "", func() {
+			for i, item := range items {
 				current := cfg.Get(item.id)
 				recording := listening == item.id
 				saving := pending == item.id
@@ -103,24 +102,26 @@ func (v *View) renderHotkeys(c *ui.Context, p settingsPalette) {
 						ui.Text(c, hint).FillWidth().FontSize(12).LineHeight(1.6).TextColor(p.muted)
 					}
 					if recording {
-						ui.Text(c, "按住修饰键，再按主键，没有反应时可改用手动设置").FontSize(12).TextColor(p.muted)
+						ui.Text(c, "按下组合键或单独的功能键，如 F1").FontSize(12).TextColor(p.muted)
 					}
 					if editor == item.id {
 						v.renderHotkeyPicker(c, p, item, draft, saving)
 					}
 				})
-				if i < len(settingsHotkeys)-1 {
+				if i < len(items)-1 {
 					ui.Box(c).FillWidth().Height(1).Background(p.border)
 				}
 			}
 		})
-		settingsDescription(c, "部分组合键可能被系统或其他应用占用，无法录制时可用「手动设置」选择键位", p.muted)
-	})
+	}
+	renderGroup("翻译", translationHotkeys)
+	renderGroup("截图", screenshotHotkeys)
+	settingsDescription(c, "部分组合键可能被系统或其他应用占用，无法录制时可用「手动设置」选择键位", p.muted)
 }
 
 func (v *View) renderHotkeyPicker(c *ui.Context, p settingsPalette, item hotkeyItem, draft hotkey.Shortcut, busy bool) {
 	ui.Column(c).FillWidth().Padding(12).Gap(10).Radius(8).Background(p.field).Children(func() {
-		ui.Text(c, "选择修饰键和主键，无需同时按下组合键").FontSize(12).TextColor(p.muted)
+		ui.Text(c, "选择修饰键和主键，功能键可单独使用").FontSize(12).TextColor(p.muted)
 		ui.Row(c).Gap(6).Children(func() {
 			modifiers := []struct {
 				bit   hotkey.Modifiers
@@ -162,7 +163,7 @@ func (v *View) renderHotkeyPicker(c *ui.Context, p settingsPalette, item hotkeyI
 				v.hotkeyConflicts[item.id] = ""
 				v.mu.Unlock()
 			}).Label(item.label + "取消手动设置")
-			p.button(c, "保存", busy || draft.Mods == 0 || draft.Key == "", func() {
+			p.button(c, "保存", busy || draft.Key == "" || draft.Mods == 0 && !hotkey.FunctionKey(draft.Key), func() {
 				v.mu.Lock()
 				v.submitHotkeyLocked(item.id, v.hotkeyDraft.String())
 				v.mu.Unlock()

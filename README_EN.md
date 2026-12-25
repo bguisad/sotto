@@ -80,7 +80,7 @@ Sotto replaces `{{source}}` with the source language (`auto` for automatic detec
 
 ## Shortcuts & Usage
 
-You can change or clear each global shortcut in **Settings → Shortcuts**. **Translate and Replace** and **Screen OCR** have no default shortcuts.
+Set or clear individual global shortcuts in **Settings → Shortcuts**.
 
 | Action | Windows Default | macOS Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -88,9 +88,23 @@ You can change or clear each global shortcut in **Settings → Shortcuts**. **Tr
 | Screenshot Translation | `Ctrl + Alt + S` | `⌥ Option + S` | Capture any screen region for OCR and instant translation |
 | Selection Translation | `Ctrl + Alt + D` | `⌥ Option + D` | Read highlighted text in the active app and pop up results beside it |
 | Translate and Replace | Unassigned | Unassigned | Select editable text and press the shortcut to replace it with its translation in the same app |
-| Screen OCR | Unassigned | Unassigned | Select a region, then press `Enter` to copy the text and close the bubble, or click **Copy Original** to keep it open |
 | Minimal Translation Mode | `Ctrl + Alt + F` | `⌥ Option + F` | Switch future selection/snip results between full Bubble and text-only Overlay |
 | Translation History | `Ctrl + Alt + H` | `⌥ Option + H` | Toggle Translation History to search, copy, or retranslate with another service |
+| Screenshot | Unassigned | Unassigned | Capture a region or window to annotate, copy, save, or pin |
+| Pin | Unassigned | Unassigned | Pin the selected region during capture. Otherwise, pin the clipboard image |
+| Screen OCR | Unassigned | Unassigned | Select a region to extract text. Press `Enter` to copy and close the bubble or click **Copy Original** to keep it open |
+
+### Screenshots and pins
+
+Choose **Screenshot** from the tray menu. Drag to select a region or click a window. Each capture is limited to one display.
+
+- **Annotate** — Drag annotations to move them, drag handles to adjust shapes, or double-click text to edit it. Choose from three **Mosaic** brush sizes and undo each stroke separately.
+- **Copy or save** — Press `Enter` to copy the image, `Ctrl/Cmd + S` to save a PNG, or `Esc` to cancel.
+- **Pin** — Click **Pin** in the toolbar to keep the selection on top. Drag to move, scroll to zoom, or double-click to reset the size. Right-click to adjust opacity or enable click-through. Choose **关闭鼠标穿透** (Disable Click-Through) in the tray to restore mouse input for all pins.
+
+Sotto processes screenshots locally. Only **OCR** and **Translate** pass the annotated selection to your configured OCR engine.
+
+### Text selection and translation windows
 
 - Select text before using **Translate and Replace**. Switching windows, typing or changing the selection while waiting cancels the write. If Sotto cannot confirm the original selection, you can copy the translation from the result overlay. Showing the toolbar never simulates Copy. If native selection APIs cannot read the text, Sotto waits until you choose an action that needs it.
 - Selection toolbar — Enable it under **Settings → Selection Assistance** and drag actions to reorder them. Translate and Translate & Replace are selected by default. You can also enable Read Aloud, Copy and Paste. Copy and Paste use the source app’s shortcuts. Replacement and paste are hidden for known read-only selections and may appear when an editor does not report editability. Exclude apps or enable the toolbar only in selected apps. Right-click the toolbar to disable it for the current app. Manual shortcuts remain available.
@@ -128,7 +142,7 @@ Download the package for your platform from [GitHub Releases](https://github.com
 <summary>macOS First-Launch Guide (Gatekeeper & Permissions)</summary>
 
 1. Gatekeeper Approval: The macOS build uses ad-hoc signing. After dragging Sotto to `Applications`, if Gatekeeper blocks the first launch, open System Settings → Privacy & Security and click "Open Anyway" ([Apple Support](https://support.apple.com/en-us/102445)).
-2. Permissions: Selection translation requires Accessibility permission; screen snip OCR requires Screen Recording permission.
+2. Selection translation requires Accessibility permission. Screenshots require Screen Recording permission.
 
 </details>
 

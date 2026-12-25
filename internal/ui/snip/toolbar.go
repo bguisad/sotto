@@ -1,0 +1,258 @@
+package snip
+
+import (
+	"runtime"
+	"strconv"
+
+	"github.com/egoist/mygo/ui"
+
+	"sotto/internal/design"
+)
+
+func glyph(path string) *ui.SVG {
+	return ui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24"><path d="` + path + `" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>`))
+}
+
+type toolButton struct {
+	label, hint string
+	icon        *ui.SVG
+}
+
+// Optical sizing on a 24-unit grid: dense shapes need more whitespace
+// than open strokes when both are rendered in an 18 DIP icon slot.
+var mosaicIcon = ui.MustParseSVG([]byte(`<svg viewBox="0 0 24 24">
+	<rect x="4" y="4" width="16" height="16" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+	<path fill="currentColor" d="M4 4H9.33V9.33H4ZM14.67 4H20V9.33H14.67ZM9.33 9.33H14.67V14.67H9.33ZM4 14.67H9.33V20H4ZM14.67 14.67H20V20H14.67Z"/>
+</svg>`))
+
+var drawingTools = [...]toolButton{
+	selectTool: {"选择", "选择标注，拖动调整位置", glyph("M4.5 3.5 20 12 13 13.5 10 20.5Z")},
+	rectangle:  {"矩形", "矩形 · 拖动控制点调整大小，按住 Shift 画正方形", glyph("M5.5 4.5H18.5Q20.5 4.5 20.5 6.5V17.5Q20.5 19.5 18.5 19.5H5.5Q3.5 19.5 3.5 17.5V6.5Q3.5 4.5 5.5 4.5Z")},
+	ellipse:    {"椭圆", "椭圆 · 拖动控制点调整大小，按住 Shift 画正圆", glyph("M21 12A9 8.5 0 1 1 3 12A9 8.5 0 1 1 21 12Z")},
+	line:       {"直线", "直线 · 拖动端点调整，按住 Shift 锁定角度", glyph("M4 20 20 4")},
+	arrow:      {"箭头", "箭头 · 拖动端点调整，按住 Shift 锁定角度", glyph("M4.5 19.5 19.5 4.5M8.5 4.5H19.5V15.5")},
+	pen:        {"画笔", "画笔 · 按住拖动绘制", glyph("M4.5 15 15 4.5Q17 2.5 19 4.5L19.5 5Q21.5 7 19.5 9L9 19.5 3.5 20.5ZM13 6.5 17.5 11")},
+	textTool:   {"文字", "文字 · 拖动调整位置，双击编辑", glyph("M4 7V4H20V7M12 4V20M8 20H16")},
+	mosaic:     {"马赛克", "马赛克 · 单击点涂，按住拖动涂抹", mosaicIcon},
+}
+
+func shortcutHint(label, key string) string {
+	if runtime.GOOS == "darwin" {
+		return label + " · ⌘" + key
+	}
+	return label + " · Ctrl+" + key
+}
+
+var commands = []struct {
+	id     string
+	button toolButton
+}{
+	{"undo", toolButton{"撤销", shortcutHint("撤销", "Z"), glyph("M9.5 4.5 3 11 9.5 17.5M3 11H14Q21 11 21 19.5")}},
+	{"redo", toolButton{"重做", shortcutHint("重做", "Shift+Z"), glyph("M14.5 4.5 21 11 14.5 17.5M21 11H10Q3 11 3 19.5")}},
+	{"ocrText", toolButton{"识字", "提取选区文字", glyph("M3.5 8V3.5H8M16 3.5H20.5V8M20.5 16V20.5H16M8 20.5H3.5V16M8 8.5H16M12 8.5V16")}},
+	{"ocr", toolButton{"翻译", "识别并翻译选区", glyph("M3 6H14M8.5 3.5V6M12 6Q10.5 13 3.5 16M5.5 9Q7.5 13 10.5 14M12 20.5 16.5 9.5 21 20.5M13.5 17H19.5")}},
+	{"pin", toolButton{"贴图", "贴到屏幕并置顶", glyph("M14 3.5 20.5 10M15 4.5 8.5 10H5.5L4.5 11 13 19.5 14 18.5V15.5L19.5 9M9 15 3.5 20.5")}},
+	{"save", toolButton{"保存", shortcutHint("保存 PNG", "S"), glyph("M12 3.5V14.5M7 9.5 12 14.5 17 9.5M3.5 15V18.5Q3.5 20.5 5.5 20.5H18.5Q20.5 20.5 20.5 18.5V15")}},
+	{"cancel", toolButton{"取消", "取消 · Esc", glyph("M5 5 19 19M19 5 5 19")}},
+	{"copy", toolButton{"复制", "复制图片 · Enter", glyph("M10 8H18.5Q20.5 8 20.5 10V18.5Q20.5 20.5 18.5 20.5H10Q8 20.5 8 18.5V10Q8 8 10 8ZM4 15.5Q3.5 15 3.5 14V5.5Q3.5 3.5 5.5 3.5H14Q15 3.5 15.5 4")}},
+}
+
+type toolbarColors struct{ panel, edge, ink, hover, active, accent ui.Color }
+
+func toolbarTheme(dark bool) toolbarColors {
+	if dark {
+		return toolbarColors{ui.Hex(design.AppPanelDark), ui.Hex("#484b51"), ui.Hex(design.AppTextDark), ui.Hex(design.PillDark), ui.Hex("#273e59"), ui.Hex(design.AccentDark)}
+	}
+	return toolbarColors{ui.Hex(design.AppPanelLight), ui.Hex(design.BorderLight), ui.Hex("#333d4d"), ui.Hex("#eef1f5"), ui.Hex("#e2efff"), ui.Hex(design.SelectionLight)}
+}
+
+// Keep the controls on the same side as tools change. When neither
+// margin fits a palette, favor leaving the selected pixels unobstructed.
+func toolbarPosition(box ui.Rect, h, height float32) (y float32, paletteAbove bool) {
+	below := box.Y + box.H + 10
+	top := box.Y - height - 10
+	if below+height+43 <= h-6 {
+		return below, false
+	}
+	if top >= 49 {
+		return top, true
+	}
+	if below+height <= h-6 {
+		return below, true
+	}
+	if top >= 6 {
+		return top, false
+	}
+	return max(6, h-height-8), true
+}
+
+func toolbarWidth() float32 {
+	return 32*float32(len(drawingTools)+len(commands)) + 47
+}
+
+func toolbarHeight(w float32) float32 {
+	if w < toolbarWidth()+10 {
+		return 78
+	}
+	return 44
+}
+
+func (s *snipScreen) toolbar(c *ui.Context, r *snipRound, box ui.Rect, w, h float32) ui.Rect {
+	e := r.editor
+	colors := toolbarTheme(c.Theme().Dark)
+	width, cell := toolbarWidth(), float32(32)
+	compact := w < width+10
+	height := toolbarHeight(w)
+	if compact {
+		cell = min(cell, (w-24)/float32(len(drawingTools)), (w-46)/float32(len(commands)))
+		width = max(cell*float32(len(drawingTools)), cell*float32(len(commands))+22) + 14
+	}
+	// The toolbar follows the selected mark while the canvas stays in selection mode.
+	kind := e.tool
+	ink := ui.Hex(inks[e.color])
+	stroke := e.strokeWidth(kind, e.size)
+	if e.draft != nil {
+		kind, ink, stroke = textTool, e.draft.ink, e.draft.width
+	} else if e.selected >= 0 {
+		m := e.marks[e.selected]
+		kind, ink, stroke = m.kind, m.ink, m.width
+	}
+	styles := kind != selectTool
+	x := max(5, min(w-width-5, box.X+box.W-width))
+	y, above := toolbarPosition(box, h, height)
+	surface := func(key string, x, y, width, height float32) ui.Element {
+		return ui.Column(c.Key(key)).Absolute().Left(x).Top(y).Size(width, height).Center().IgnoreInput(e.drag != idle).
+			Background(colors.panel).Border(1, colors.edge).Radius(12).Shadow(0, 3, 12, 0, ui.Hex("#0c172b33"))
+	}
+	sep := func() { ui.Box(c).Size(1, 18).Margin(0, 5).Background(colors.edge) }
+	onClick := func(fn func()) func() {
+		return func() {
+			if s.round != r || !r.task.Valid() || e.drag != idle || r.selection.submitted {
+				return
+			}
+			fn()
+			if e.draft == nil && !r.selection.submitted {
+				e.canvas.Focus(c)
+			}
+		}
+	}
+	button := func(key any, item toolButton, disabled bool, fn func()) {
+		b := ui.ButtonBase(c.Key(key)).Label(item.label).Tooltip(item.hint).KeepFocus().Disabled(disabled).Cursor(ui.CursorPointer).Size(cell, 31).Center().Radius(7).FocusRing(true)
+		id, isTool := key.(tool)
+		active := isTool && id == kind
+		if isTool {
+			b.Role(ui.RoleToggleButton).Checked(active)
+		}
+		fg := colors.ink
+		switch {
+		case active:
+			b.Background(colors.active)
+			fg = colors.accent
+		case b.Hovered() && !disabled:
+			b.Background(colors.hover)
+		}
+		if disabled {
+			b.Opacity(.43)
+		} else if b.Pressed() {
+			b.Opacity(.7)
+		}
+		b.OnClick(onClick(fn)).Children(func() {
+			ui.Icon(c, item.icon).Size(18, 18).TextColor(fg)
+		})
+	}
+	tools := func() {
+		for i, t := range drawingTools {
+			if tool(i) == textTool && e.draft != nil {
+				t.hint = "文字 · Enter 确认，Shift+Enter 换行"
+			}
+			button(tool(i), t, false, func() {
+				e.commitText()
+				e.tool = tool(i)
+				e.selected = -1
+				s.refreshEffects(r)
+			})
+		}
+	}
+	actions := func() {
+		textChanged := e.hasTextEdit()
+		for _, a := range commands {
+			if a.id == "ocrText" || a.id == "cancel" {
+				sep()
+			}
+			disabled := a.id == "undo" && len(e.undo) == 0 && !textChanged ||
+				a.id == "redo" && (len(e.redo) == 0 || textChanged)
+			button(a.id, a.button, disabled, func() {
+				switch a.id {
+				case "cancel":
+					s.complete(r, "")
+				case "undo", "redo":
+					e.commitText()
+					e.history(a.id == "redo")
+					s.refreshEffects(r)
+				default:
+					s.complete(r, a.id)
+				}
+			})
+		}
+	}
+	surface("tools", x, y, width, height).Children(func() {
+		if compact {
+			ui.Row(c).AlignItems(ui.Center).Children(tools)
+			ui.Row(c).AlignItems(ui.Center).Children(actions)
+		} else {
+			ui.Row(c).AlignItems(ui.Center).Children(func() { tools(); sep(); actions() })
+		}
+	})
+	bar := ui.Rect{X: x, Y: y, W: width, H: height}
+	if !styles {
+		return bar
+	}
+	sy := y + height + 5
+	if above {
+		sy = y - 43
+	}
+	showInk := kind != mosaic
+	sw := float32(94)
+	if showInk {
+		sw += float32(len(inks))*26 + 11
+	}
+	sx := max(x, min(x+width-sw, x+(float32(kind)+.5)*cell-sw/2+7))
+	surface("style", sx, sy, sw, 38).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Children(func() {
+			option := func(key any, label string, selected bool, fn, content func()) {
+				b := ui.ButtonBase(c.Key(key)).Size(26, 26).KeepFocus().Label(label).Tooltip(label).Cursor(ui.CursorPointer).Center().Radius(7)
+				if selected {
+					b.Background(colors.active).Border(1, colors.accent)
+				} else if b.Hovered() {
+					b.Background(colors.hover)
+				}
+				b.OnClick(onClick(fn)).Children(content)
+			}
+			if showInk {
+				for i, name := range []string{"红色", "黄色", "绿色", "蓝色", "白色", "黑色"} {
+					color := ui.Hex(inks[i])
+					option(inks[i], name, ink == color, func() { s.restyle(r, i, -1) }, func() {
+						ui.Box(c).Size(14, 14).Radius(7).Background(color).Border(1, ui.Hex("#80808050"))
+					})
+				}
+				sep()
+			}
+			for i, name := range []string{"细", "中", "粗"} {
+				if kind == textTool {
+					name = strconv.Itoa(textSizes[i])
+				}
+				option(i, name, stroke == e.strokeWidth(kind, i), func() { s.restyle(r, -1, i) }, func() {
+					if kind == textTool {
+						ui.Text(c, name).FontSize(12).FontWeight(500).TextColor(colors.ink)
+						return
+					}
+					d := float32(4 + i*3)
+					ui.Box(c).Size(d, d).Radius(d / 2).Background(colors.ink)
+				})
+			}
+		})
+	})
+	bar.Y = min(y, sy)
+	bar.H = max(y+height, sy+38) - bar.Y
+	return bar
+}

@@ -10,6 +10,20 @@ For subsystem architectures and platform integration details, see [Windows Archi
 
 Tester does not create native windows; symbol loading does not prove actual selection capture or screen capture. Cross-compilation is not platform test execution. Default tests do not synthesize input, modify the general pasteboard, or capture the actual screen.
 
+## Screenshot editor and pins
+
+Run on Windows and macOS with non-sensitive sample content.
+
+- **Capture** — Start from the tray and the shortcut. Click the frontmost window, then drag to reselect. Check edge resizing, pixel nudges and color sampling on displays with different scales and negative coordinates.
+- **Multiple displays** — Select on A, including before the snapshot loads. Drag, click and try `Ctrl/Cmd + A` on B. B stays dimmed without a second selection or loupe. Edit and pin on A. Repeat, cancel from B and start a new capture there.
+- **Session** — Repeating the shortcut preserves edits. Cancel and reopen immediately. Check cancellation during capture and display changes mid-selection.
+- **Annotations** — Select, move and resize shapes, adjust line and arrow endpoints, and check tool and style changes. Test `Shift` constraints, deletion, undo and redo.
+- **Text** — Near a crop edge, choose a Chinese IME candidate, insert a line break with `Shift + Enter` and confirm with `Enter`. Drag without switching tools. Double-click to edit, then press `Esc` to restore the original.
+- **Mosaic** — Dab and draw a curve with each of the three brush sizes. The interior stays clear. Undo removes one stroke.
+- **Export** — Compare pasted and saved PNGs at original resolution. Check text wrapping, placement and absence of editing controls. Canceling a save leaves existing files intact.
+- **Pins** — Pin an annotated crop in place, then pin a different clipboard image. Zoom and opacity must not affect exports. Enable click-through on both and restore both from the tray. Pins hide during capture and return without stealing focus after cancellation.
+- **OCR** — Ordinary screenshots make no OCR requests. Test explicit OCR and translation on the annotated crop, then the direct shortcuts in both translation modes.
+
 ## Selection toolbar
 
 On each platform, use a disposable rich-text document and a read-only page.
