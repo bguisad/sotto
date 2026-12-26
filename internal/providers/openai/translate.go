@@ -117,14 +117,12 @@ func mapError(code, kind string) error {
 		return errors.New("原文过长，请缩短后重试")
 	case "credit_balance_exhausted":
 		return errors.New("账户余额不足，请前往控制台充值")
-	case "insufficient_quota", "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "organization_usage_limit_exceeded":
-		return errors.New("调用额度已用完，请检查服务商控制台")
 	case "rate_limit_exceeded", "slow_down":
 		return errors.New("请求过于频繁，请稍后重试")
 	case "server_is_overloaded":
 		return errors.New("服务暂时不可用，请稍后重试")
 	}
-	if kind == "insufficient_quota" {
+	if chat.IsOpenAIQuotaError(code, kind) {
 		return errors.New("调用额度已用完，请检查服务商控制台")
 	}
 	return nil
