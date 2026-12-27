@@ -30,7 +30,11 @@ type Program struct {
 }
 
 func Compile(ctx context.Context, m spec.Manifest, names iter.Seq[string], read func(string) ([]byte, error)) (*Program, error) {
-	p := &Program{id: m.ID, version: m.Version, capability: m.Capabilities[0], scripts: map[string]*moejs.Script{}}
+	caps := m.Capabilities.Names()
+	if len(caps) != 1 {
+		return nil, usermessage.New("Bob 插件须声明一项能力")
+	}
+	p := &Program{id: m.ID, version: m.Version, capability: caps[0], scripts: map[string]*moejs.Script{}}
 	for name := range names {
 		if !strings.HasSuffix(name, ".js") || strings.HasPrefix(name, "__MACOSX/") {
 			continue
@@ -41,7 +45,7 @@ func Compile(ctx context.Context, m spec.Manifest, names iter.Seq[string], read 
 		}
 		body := string(data)
 		if name == Entry {
-			body += "\n;return {translate:typeof translate==='function'?translate:null,ocr:typeof ocr==='function'?ocr:null,supportLanguages:typeof supportLanguages==='function'?supportLanguages:null,pluginTimeoutInterval:typeof pluginTimeoutInterval==='function'?pluginTimeoutInterval:null}"
+			body += "\n;return {tts:typeof tts==='function'?tts:null,translate:typeof translate==='function'?translate:null,ocr:typeof ocr==='function'?ocr:null,supportLanguages:typeof supportLanguages==='function'?supportLanguages:null,pluginTimeoutInterval:typeof pluginTimeoutInterval==='function'?pluginTimeoutInterval:null}"
 		}
 		fn, err := moejs.CompileFunction(name, "module,exports,require", body, moejs.FunctionOptions{Context: ctx})
 		if err != nil {

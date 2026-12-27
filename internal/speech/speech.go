@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"sotto/internal/languages"
 )
 
 var ErrUnavailable = errors.New("speech: system speech unavailable")
@@ -22,6 +24,10 @@ type engine interface {
 }
 
 type request struct {
+	options    Options
+	remaining  string
+	next       *pendingClip
+	notice     error
 	text, lang string
 	audioURL   string
 	audio      []byte
@@ -66,10 +72,7 @@ func newSpeaker(open func() (engine, error)) *Speaker {
 // onDone may run on any thread and must return promptly. It receives nil on
 // completion, cancellation, or replacement.
 func (s *Speaker) Speak(text, lang string, onDone func(error)) func() {
-	if strings.TrimSpace(text) == "" {
-		return nil
-	}
-	return s.submit(&request{text: text, lang: lang, onDone: onDone})
+	return s.SpeakWith(text, lang, Options{}, onDone)
 }
 
 // PlayAudio shares the same replacement queue as system speech.
@@ -156,8 +159,9 @@ func (s *Speaker) run(wake <-chan struct{}, done chan struct{}) {
 }
 
 type playbackStatus struct {
-	finished bool
-	err      error
+	finished   bool
+	err        error
+	clipFailed bool // The clip cannot resume. Cleanup errors alone remain retryable.
 }
 
 const (
@@ -178,6 +182,8 @@ func (s *Speaker) serve(wake <-chan struct{}) {
 		}
 	}()
 	for {
+		var r *request
+		var err error
 		select {
 		case <-idle:
 			return
@@ -186,6 +192,14 @@ func (s *Speaker) serve(wake <-chan struct{}) {
 			e.checkPlayback(status)
 			continue
 		case result := <-status:
+			if result.clipFailed {
+				if playing.options.Synthesize == nil {
+					s.finish(playing, result.err)
+					return
+				}
+				r, err = playing, result.err
+				break
+			}
 			if result.err != nil {
 				log.Printf("speech: %v", result.err)
 				checkFailures++
@@ -197,64 +211,86 @@ func (s *Speaker) serve(wake <-chan struct{}) {
 				continue
 			}
 			checkFailures = 0
-			if result.finished {
-				s.finish(playing, nil)
+			if result.finished && playing.next != nil {
+				r = playing
+				r.remaining = r.next.text
+			} else if result.finished {
+				s.finish(playing, playing.notice)
 				playing, status = nil, nil
 				idle = time.After(engineIdleTimeout)
+				continue
 			} else {
 				poll = time.After(playbackCheckInterval)
+				continue
 			}
-			continue
 		case <-wake:
-		}
-
-		s.mu.Lock()
-		r, closed := s.current, s.closed
-		s.mu.Unlock()
-		if closed || (r == nil && e == nil) {
-			return
-		}
-		if r == nil {
-			if playing != nil {
-				e.stop()
-				playing, poll, status = nil, nil, nil
+			s.mu.Lock()
+			var closed bool
+			r, closed = s.current, s.closed
+			s.mu.Unlock()
+			if closed || (r == nil && e == nil) {
+				return
 			}
-			if idle == nil {
-				idle = time.After(engineIdleTimeout)
+			if r == nil {
+				if playing != nil {
+					e.stop()
+					playing, poll, status = nil, nil, nil
+				}
+				if idle == nil {
+					idle = time.After(engineIdleTimeout)
+				}
+				continue
 			}
+			if r == playing {
+				continue
+			}
+			if r.options.Synthesize != nil {
+				r.remaining = r.text
+				r.prefetch(r.text)
+			}
+		}
+		if r.ctx.Err() != nil {
 			continue
 		}
-		if r == playing {
-			continue
-		}
-		var err error
-		if r.audioURL != "" {
+		if r.audioURL != "" || r.options.Synthesize != nil {
 			// Stop the previous utterance before waiting on the network.
 			playing, poll, idle, status = nil, nil, nil, nil
 			if e != nil {
 				e.stop()
 			}
+		}
+		clip := r
+		if r.audioURL != "" {
 			download, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 			r.audio, err = fetchAudio(download, r.audioURL)
 			cancel()
+		} else if r.options.Synthesize != nil {
+			clip, err = r.nextClip(err)
+		}
+		if r.ctx.Err() != nil {
+			continue
 		}
 		if e == nil && err == nil {
 			e, err = s.open()
-		}
-		// A click or shutdown during initialization supersedes this request.
-		if r.ctx.Err() != nil {
-			continue
+			// A click or shutdown during initialization supersedes this request.
+			if r.ctx.Err() != nil {
+				continue
+			}
 		}
 		if err != nil {
 			r.reportError(err)
 			return
 		}
-		e.speak(r)
+		// A delayed AppKit start can fail just before a queued check sees
+		// an idle player. Keep both reports in order without blocking the UI.
+		status = make(chan playbackStatus, 2)
+		if r.options.Synthesize != nil && len(clip.audio) != 0 {
+			reply := status
+			clip.onError = func(err error) { reply <- playbackStatus{err: err, clipFailed: true} }
+		}
+		e.speak(clip)
 		playing = r
 		checkFailures = 0
-		// One buffered slot per utterance lets a superseded AppKit check
-		// finish without blocking the UI or retiring the replacement voice.
-		status = make(chan playbackStatus, 1)
 		idle = nil
 		poll = time.After(playbackCheckInterval)
 	}
@@ -290,6 +326,30 @@ func voiceIndex(code string, attributes []string) int {
 		}
 	}
 	return fallback
+}
+
+// A multilingual token has no single sample language. Let the user's
+// preview language decide instead of taking the first advertised locale.
+func sapiVoiceLanguage(attributes string) string {
+	var primary uint16
+	for id := range strings.SplitSeq(attributes, ";") {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		value, err := strconv.ParseUint(id, 16, 16)
+		lang := uint16(value) & 0x3ff
+		if err != nil || lang == 0 || primary != 0 && primary != lang {
+			return ""
+		}
+		primary = lang
+	}
+	for _, lang := range languages.List {
+		if primaryLanguage(lang) == primary {
+			return lang
+		}
+	}
+	return ""
 }
 
 // primaryLanguage maps app/script codes to Windows primary language IDs.

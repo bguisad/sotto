@@ -72,13 +72,8 @@ func validateManifest(m Manifest, app string) error {
 	if !identifier().MatchString(m.ID) || strings.TrimSpace(m.Name) == "" || len(m.Name) > 160 || !identifier().MatchString(m.Version) || len(m.Settings) > 64 || len(m.Permissions.Network) > maxOrigins {
 		return usermessage.New("插件信息不完整或标识无效")
 	}
-	if len(m.Capabilities) == 0 || len(m.Capabilities) > 2 {
+	if m.Capabilities == (spec.Capabilities{}) {
 		return usermessage.New("插件未声明有效的能力")
-	}
-	for i, c := range m.Capabilities {
-		if (c != "translate" && c != "ocr") || slices.Contains(m.Capabilities[:i], c) {
-			return usermessage.New("仅支持翻译和文字识别插件")
-		}
 	}
 	for _, origin := range m.Permissions.Network {
 		if _, err := singleOrigin(origin); err != nil || strings.Contains(origin, "*") {

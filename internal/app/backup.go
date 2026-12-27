@@ -221,7 +221,12 @@ func backupConflictPrompt(local, incoming config.Settings, ids []string) string 
 		name := shared.ServiceDisplayName(incoming.Services, id)
 		current := shared.ServiceDisplayName(local.Services, id)
 		prefix := ""
-		if s, ok := incoming.OCR.Find(id); ok {
+		if s, ok := incoming.Speech.Find(id); ok {
+			prefix = "语音合成 · "
+			name = s.DisplayName()
+			old, _ := local.Speech.Find(id)
+			current = old.DisplayName()
+		} else if s, ok := incoming.OCR.Find(id); ok {
 			prefix = "文字识别 · "
 			name = s.DisplayName()
 			old, _ := local.OCR.Find(id)
@@ -297,6 +302,14 @@ func (a *application) commitSettingsBackup(ctx context.Context, data config.Back
 		// Conflict resolution can retain the local engine instead of the imported one.
 		if data.HasOCREngine() && cfg.OCR.Engine == data.Settings.OCR.Engine {
 			cfg.FallbackMissingOCR(true)
+		}
+	}
+	if scope.Has(config.BackupSpeech) {
+		if data.HasSpeechServices() {
+			cfg.Speech = merge.speech(previous.Speech, cfg.Speech, data.HasSpeechEngine())
+		}
+		if data.HasSpeechEngine() && cfg.Speech.Engine == data.Settings.Speech.Engine {
+			cfg.FallbackMissingSpeech(true)
 		}
 	}
 	if len(merge.conflicts) > 0 {
@@ -404,6 +417,7 @@ func (a *application) undoSettingsBackup(ctx context.Context, preview *config.Ba
 	}
 	// Undo restores a local selection, including ask-on-use network access.
 	cfg.FallbackMissingOCR(false)
+	cfg.FallbackMissingSpeech(false)
 	// Remove credentials of services added after the snapshot. An explicit
 	// snapshot entry takes precedence, including a previously detached key.
 	writes := make(map[string]string, len(data.Credentials))
