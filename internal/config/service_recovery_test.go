@@ -6,13 +6,60 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"sotto/internal/plugin"
 )
+
+// Settings looked up the first installation while the runtime loaded the last.
+// Keep the accounts for relinking, but never pick a grant based on file order.
+func TestDuplicatePluginRecovery(t *testing.T) {
+	p := &plugin.Package{Digest: strings.Repeat("a", 64), Manifest: plugin.Manifest{
+		ID: "shared", Source: plugin.SourceSotto, Capabilities: []string{"translate", "ocr"},
+	}}
+	cfg := Default()
+	cfg.ChangePlugin(p.Prefix(), p, "api.example")
+	txt, ocr := cfg.Services[len(cfg.Services)-1], cfg.OCR.Services[0]
+	bob := plugin.Installation{Metadata: p.Metadata()}
+	bob.Source = plugin.SourceBob
+	duplicate := cfg.Plugins[0]
+	duplicate.Network = "*"
+	cfg.Plugins = append(cfg.Plugins, bob, duplicate)
+	if _, err := json.Marshal(cfg); err == nil {
+		t.Fatal("saved duplicate plugin grants")
+	}
+	raw, err := json.Marshal(settingsDocument(cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range [][]byte{raw, bytes.Replace(raw, []byte(`["*"]`), []byte(`["bad url"]`), 1)} {
+		path := filepath.Join(t.TempDir(), "settings.json")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		loaded, reset, err := LoadWithStatus(path)
+		if err != nil || reset || !slices.Equal(loaded.Plugins, []plugin.Installation{bob}) {
+			t.Fatalf("unexpected recovered grants: %+v, %v", loaded.Plugins, err)
+		}
+		if s, ok := loaded.OCR.Find(ocr.ID); !ok || s != ocr || loaded.Services.Find(txt.ID) == nil {
+			t.Fatal("discarded service accounts with ambiguous installation")
+		}
+		if original, err := os.ReadFile(path + ".bak"); err != nil || !bytes.Equal(original, data) {
+			t.Fatal("lost original settings")
+		}
+	}
+}
 
 func TestIsolateDamagedServices(t *testing.T) {
 	// One bad row used to reset every preference. Neither side of a duplicate
 	// may inherit the credential, even when only one row can be decoded.
 	const raw = `{"schemaVersion":2,"translation":{"targetLanguage":"ja"},"history":{"enabled":false,"retentionDays":7},
+	"plugins":[
+	  {"id":"broken","source":"sotto","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","network":["first.example, second.example"]},
+	  {"id":"missing","source":"sotto","digest":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","detached":true},
+	  {"id":"kept","source":"sotto","digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","network":["https://api.example"]}
+	],
 	"services":[
 	  {"id":"google","provider":"google","enabled":true},
 	  {"id":"openai-work","provider":"openai-compatible","enabled":true,"options":{"baseURL":"https://example.org"}},
@@ -47,6 +94,9 @@ func TestIsolateDamagedServices(t *testing.T) {
 		t.Fatal("lost original rows after reload")
 	}
 	for _, s := range []Settings{cfg, saved} {
+		if len(s.Plugins) != 1 || s.Plugins[0].ID != "kept" || s.Plugins[0].Network != "https://api.example" {
+			t.Fatalf("recovery retained a placeholder or invalid installation: %+v", s.Plugins)
+		}
 		if s.Translation.TargetLanguage != "ja" || s.History != (HistorySettings{RetentionDays: 7}) ||
 			!slices.Equal(s.Services.ActiveIDs(), []string{"google", "dictionary"}) ||
 			s.Services.Find("openai-work") != nil || s.Services.Find("openai-bad") != nil || s.Services.Find("future") == nil ||

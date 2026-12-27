@@ -12,6 +12,7 @@ import (
 	"sotto/internal/config"
 	"sotto/internal/dictionary/mdict"
 	"sotto/internal/keys"
+	"sotto/internal/plugin"
 	"sotto/internal/providers/dictionary"
 	"sotto/internal/service"
 )
@@ -21,6 +22,7 @@ const NoSupportedDirection = "当前启用的服务均不支持该翻译方向"
 // Request holds dispatch policy and both forms of the input.
 type Request struct {
 	OnlyService     string // empty for automatic dispatch
+	RetryOrigin     string // a previously refused address, scoped to OnlyService
 	Original        string // original input for whole-document tasks
 	TranslationErr  error  // cleanup failure isolated from whole-document tasks
 	Text            string
@@ -106,10 +108,23 @@ func runInstances(ctx context.Context, jobs []Instance, cfg config.Settings, k K
 			continue
 		}
 		wg.Go(func() {
-			progress, stopProgress := streamProgressWithPrefix(ctx, publish)
-			res, err := translateParts(ctx, t.provider, req, conn, parts, progress)
+			runCtx := ctx
+			if !conn.Plugin.IsZero() {
+				var stop func()
+				runCtx, stop = plugin.Watch(ctx, id)
+				defer stop()
+				if id == req.OnlyService && req.RetryOrigin != "" {
+					runCtx = plugin.WithNetworkRetry(runCtx, req.RetryOrigin)
+				}
+			}
+			progress, stopProgress := streamProgressWithPrefix(runCtx, publish)
+			res, err := translateParts(runCtx, t.provider, req, conn, parts, progress)
 			// Stop scheduled partials before the terminal result can enable actions.
 			stopProgress()
+			if runCtx.Err() != nil {
+				publish(Result{Err: "插件服务已更改，请重试"})
+				return
+			}
 			if errors.Is(err, service.ErrSkip) {
 				// Automatic dictionary misses are silent. An explicit lookup needs an answer.
 				if req.OnlyService == "dictionary" {
@@ -119,6 +134,9 @@ func runInstances(ctx context.Context, jobs []Instance, cfg config.Settings, k K
 			}
 			if err != nil {
 				res.Err, res.Streaming = UserMessage(err), false
+				if denied, ok := errors.AsType[*plugin.NetworkDenied](err); ok {
+					res.DeniedOrigin = denied.Origin
+				}
 				// A partial translation is an incomplete result, never a reason to
 				// hide the card or send the whole document to another service.
 				res.UnsupportedDirection = errors.Is(err, service.ErrUnsupportedDirection) && strings.TrimSpace(res.Text) == ""

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"sotto/internal/plugin"
 	"sotto/internal/usermessage"
 )
 
@@ -22,7 +23,20 @@ var errSettingsVersion = usermessage.New("设置版本无效或当前版本不�
 // settingsDocument uses the v2 field tags without recursing into Settings' JSON methods.
 type settingsDocument Settings
 
+type pluginIdentity struct {
+	Source plugin.Source `json:"source"`
+	ID     string        `json:"id"`
+}
+
 func (s Settings) validateStored() error {
+	installed := make(map[pluginIdentity]bool, len(s.Plugins))
+	for _, g := range s.Plugins {
+		key := pluginIdentity{g.Source, g.ID}
+		if installed[key] {
+			return usermessage.New("设置包含重复的插件安装记录")
+		}
+		installed[key] = true
+	}
 	seen := make(map[string]bool)
 	for _, item := range s.Services {
 		if err := item.validateStored(); err != nil {
@@ -116,7 +130,7 @@ func (s *Service) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	item := Service{ID: ref.ID, Provider: ref.Provider, Name: ref.Name}
-	if item.Supported() {
+	if ref.Provider == plugin.Provider || item.Supported() {
 		type document Service
 		if err := jsonv2.Unmarshal(data, (*document)(&item)); err != nil {
 			return err
@@ -132,6 +146,15 @@ func (s Service) validateStored() error {
 	if s.ID == "" || strings.TrimSpace(s.ID) != s.ID || strings.TrimSpace(s.Provider) == "" {
 		return usermessage.New("设置包含无效的服务")
 	}
+	if s.Provider == plugin.Provider {
+		if !s.Plugin.Valid(s.ID) {
+			return usermessage.New("插件服务标识无效")
+		}
+		return nil
+	}
+	if strings.HasPrefix(s.ID, "plugin-") || !s.Plugin.IsZero() {
+		return usermessage.New("插件提供方无效")
+	}
 	d := translationDefinition(s.ID)
 	// Keep unknown pairs for newer versions, but never let either half of a
 	// known identity claim a different credential namespace.
@@ -146,11 +169,12 @@ func (s Service) validateStored() error {
 	return nil
 }
 
-// Decode the rest of the document normally, deferring just the two lists.
+// Decode the rest of the document normally, deferring services and their grants.
 // A failure outside those lists still needs the usual damaged-file recovery.
 func recoverServices(data []byte) (Settings, error) {
 	var doc struct {
 		settingsDocument
+		Plugins  json.RawMessage `json:"plugins"`
 		Services json.RawMessage `json:"services"`
 		OCR      struct {
 			OCRSettings
@@ -162,9 +186,18 @@ func recoverServices(data []byte) (Settings, error) {
 		return Settings{}, fmt.Errorf("recover settings: %w", err)
 	}
 	cfg := Settings(doc.settingsDocument)
+	for _, row := range uniqueRows[pluginIdentity](doc.Plugins) {
+		var installed plugin.Installation
+		if jsonv2.Unmarshal(row, &installed) == nil {
+			cfg.Plugins = append(cfg.Plugins, installed)
+		}
+	}
+	type serviceID struct {
+		ID string `json:"id"`
+	}
 	if doc.Services != nil {
 		cfg.Services = nil
-		for _, row := range uniqueServiceRows(doc.Services) {
+		for _, row := range uniqueRows[serviceID](doc.Services) {
 			var item Service
 			if jsonv2.Unmarshal(row, &item) == nil && item.validateStored() == nil {
 				cfg.Services = append(cfg.Services, item)
@@ -172,7 +205,7 @@ func recoverServices(data []byte) (Settings, error) {
 		}
 	}
 	cfg.OCR = doc.OCR.OCRSettings
-	for _, row := range uniqueServiceRows(doc.OCR.Services) {
+	for _, row := range uniqueRows[serviceID](doc.OCR.Services) {
 		var item OCRService
 		if jsonv2.Unmarshal(row, &item) == nil && item.validateStored() == nil {
 			cfg.OCR.Services = append(cfg.OCR.Services, item)
@@ -181,24 +214,22 @@ func recoverServices(data []byte) (Settings, error) {
 	return Normalize(cfg), nil
 }
 
-// Count IDs before decoding options so even a malformed duplicate cannot
-// decide which endpoint inherits a saved credential.
-func uniqueServiceRows(data []byte) []json.RawMessage {
+// Check identity before decoding options or grants. Even a malformed duplicate
+// must not decide which endpoint or package inherits saved credentials or permissions.
+func uniqueRows[ID comparable](data []byte) []json.RawMessage {
 	var rows []json.RawMessage
-	if jsonv2.Unmarshal(data, &rows) != nil {
+	if len(data) == 0 || jsonv2.Unmarshal(data, &rows) != nil {
 		return nil
 	}
-	first := make(map[string]int)
+	first := make(map[ID]int)
 	for i, row := range rows {
-		var ref struct {
-			ID string `json:"id"`
-		}
-		if jsonv2.Unmarshal(row, &ref) != nil || ref.ID == "" {
+		var ref ID
+		if jsonv2.Unmarshal(row, &ref) != nil {
 			rows[i] = nil
-		} else if prev, found := first[ref.ID]; found {
+		} else if prev, found := first[ref]; found {
 			rows[prev], rows[i] = nil, nil
 		} else {
-			first[ref.ID] = i
+			first[ref] = i
 		}
 	}
 	return slices.DeleteFunc(rows, func(row json.RawMessage) bool { return row == nil })

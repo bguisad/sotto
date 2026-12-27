@@ -142,7 +142,7 @@ func OCR() recognition.Provider {
 - Settings-only exports omit keyring entries. They include URLs and prompts, so never put credentials in either. Exporting keyring values requires encryption. See [Backup and restore decisions](#backup-and-restore-decisions) for merge rules.
 - Portable backups require usable destinations for configured services. An untouched built-in template can omit a required URL. The local undo snapshot can preserve a missing required address with no fallback, or a vision draft without a model or address. This lets a restore repair an incomplete account. Both formats validate service identities, explicit addresses and prompt modes.
 - Unknown services retain only safe identity and name data. Discard opaque JSON, skip credential enumeration and exclude unsupported rows from execution and missing-credential prompts. New option types, identity rules, native engines, lifecycle policies or special operations such as DeepL usage and Magpie discovery may require explicit changes to storage, validation, scheduling and UI.
-- This is a compiled-in Go extension point. Scoped inputs do not sandbox code. Untrusted plugins would need process isolation, permissions and a versioned storage and execution contract.
+- For local JavaScript providers, see the [plugin guide](plugins.md). The host binds the archive digest to a local network grant and creates a separate MoeJS runtime per call. Only install trusted packages, since these runtimes share the app process.
 
 ## Backup and restore decisions
 
@@ -165,6 +165,8 @@ For built-in translation services with account settings, handle untouched templa
 | Incomplete | Complete | Replace local automatically |
 | Complete | Complete, different | Ask |
 | Incomplete | Incomplete, different | Ask |
+
+If the installed package does not match the saved fingerprint or lacks the required capability, restore reports the account as missing its plugin. This also applies when the package is absent. Treat these accounts as incomplete for the merge table above. Keep the translator's enabled preference but skip execution, and fall back to local OCR. Relinking checks active accounts against the incoming package's configuration and required credentials before publishing it.
 
 An imported incomplete translator stays disabled. Supported incomplete accounts remain editable. Even a model change or an optional credential difference can trigger a conflict when both sides have equal completeness.
 

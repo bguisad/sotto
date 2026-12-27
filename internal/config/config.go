@@ -16,6 +16,7 @@ import (
 
 	"sotto/internal/languages"
 	"sotto/internal/naming"
+	"sotto/internal/plugin"
 	"sotto/internal/providers/deepl"
 	"sotto/internal/providers/magpie"
 	"sotto/internal/providers/openai"
@@ -32,13 +33,13 @@ const compatibleProvider = openai.CompatibleProvider
 type ServiceSettings []Service
 
 type Service struct {
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	Enabled  bool   `json:"enabled"`
+	Manual   bool   `json:"manual"`
 	// Keep configured accounts distinguishable from unused built-in templates
 	// when a settings-only backup moves to a machine without the key.
 	HasAccount     bool           `json:"hasAccount,omitzero"`
-	ID             string         `json:"id"`
-	Provider       string         `json:"provider"`
-	Enabled        bool           `json:"enabled"`
-	Manual         bool           `json:"manual"`
 	Name           string         `json:"name,omitempty"`
 	Prompt         PromptSettings `json:"prompt,omitzero"`
 	ServiceOptions `json:"options,omitempty"`
@@ -197,10 +198,16 @@ func (s Service) DisplayName() string {
 			return name
 		}
 	}
+	if s.Provider == plugin.Provider {
+		return cmp.Or(s.Plugin.Data().Name, def.Name, s.ID)
+	}
 	return cmp.Or(def.Name, s.ID)
 }
 
 func (s Service) Supported() bool {
+	if s.Provider == plugin.Provider {
+		return s.Plugin.Valid(s.ID) && s.Plugin.Package("translate") != nil
+	}
 	return translationDefinition(s.ID).Provider == s.Provider && s.Provider != ""
 }
 
@@ -347,15 +354,16 @@ var TrayClickActions = []string{
 
 // Settings is the current settings document used by the app and backups.
 type Settings struct {
-	SchemaVersion int                 `json:"schemaVersion"`
-	App           AppSettings         `json:"app"`
-	Appearance    AppearanceSettings  `json:"appearance"`
-	Selection     SelectionSettings   `json:"selection"`
-	OCR           OCRSettings         `json:"ocr"`
-	Translation   TranslationSettings `json:"translation"`
-	Services      ServiceSettings     `json:"services"`
-	Hotkeys       HotkeySettings      `json:"hotkeys"`
-	History       HistorySettings     `json:"history"`
+	Plugins       []plugin.Installation `json:"plugins,omitempty"`
+	SchemaVersion int                   `json:"schemaVersion"`
+	App           AppSettings           `json:"app"`
+	Appearance    AppearanceSettings    `json:"appearance"`
+	Selection     SelectionSettings     `json:"selection"`
+	OCR           OCRSettings           `json:"ocr"`
+	Translation   TranslationSettings   `json:"translation"`
+	Services      ServiceSettings       `json:"services"`
+	Hotkeys       HotkeySettings        `json:"hotkeys"`
+	History       HistorySettings       `json:"history"`
 }
 
 type AppSettings struct {
@@ -429,6 +437,7 @@ func (s *TranslationSettings) SetMinimal(enabled bool) {
 // Clone isolates editable slices from other snapshots.
 func (s Settings) Clone() Settings {
 	s.Selection = s.Selection.Clone()
+	s.Plugins = slices.Clone(s.Plugins)
 	s.Services = s.Services.Clone()
 	s.OCR.Services = slices.Clone(s.OCR.Services)
 	s.Translation.CopyFormats = slices.Clone(s.Translation.CopyFormats)
@@ -588,7 +597,7 @@ func (s *Settings) addMissingBuiltins() {
 // Portable backups must not invent service rows while normalizing options.
 func (s *Settings) normalizeFields() {
 	s.SchemaVersion = schemaVersion
-	if item, ok := s.OCR.Find(s.OCR.Engine); !ok || item.Validate() != nil {
+	if item, ok := s.OCR.Find(s.OCR.Engine); !ok || (item.Provider != plugin.Provider && item.Validate() != nil) {
 		s.OCR.Engine = ocrEngineFor(runtime.GOOS, s.OCR.Engine)
 	}
 	switch s.History.RetentionDays {

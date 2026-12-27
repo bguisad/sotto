@@ -110,8 +110,23 @@ func snapshot(names []string, read func(string) ([]byte, error)) snapshotData {
 	return out
 }
 
+// ForTranslation uses the saved binding for portable accounts, even if the
+// installation is absent or a different version declares other credentials.
+func ForTranslation(s config.Service) []string {
+	if s.Provider == "plugin" {
+		return s.PluginKeys()
+	}
+	if !s.Supported() {
+		return nil
+	}
+	return ForServices(s.ID)
+}
+
 // ForOCR returns the secret first, followed by the account ID for signed APIs.
 func ForOCR(s config.OCRService) []string {
+	if s.Provider == "plugin" {
+		return s.PluginKeys()
+	}
 	var names []string
 	for _, field := range slices.Backward(s.CredentialFields()) {
 		names = append(names, s.CredentialName(field.Name))
@@ -127,10 +142,7 @@ func BackupKeysFor(cfg config.Settings, scope config.BackupScope) BackupKeys {
 	groups := make(BackupKeys)
 	if scope.Has(config.BackupServices) {
 		for _, s := range cfg.Services {
-			if !s.Supported() {
-				continue
-			}
-			for _, name := range ForServices(s.ID) {
+			for _, name := range ForTranslation(s) {
 				groups[name] = config.BackupServices
 			}
 		}
