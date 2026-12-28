@@ -22,8 +22,8 @@ import (
 	"sotto/internal/ui/settings"
 )
 
-func TestSpeechCredentialIsolation(t *testing.T) {
-	// Editing a selected URL must neither redirect speech nor reuse the old secret.
+func TestSpeechChangeEndpoint(t *testing.T) {
+	// An explicit address edit used to require a new key and reset the selected service.
 	a, k := ocrApp(t)
 	s := config.NewSpeechService()
 	s.BaseURL, s.Model, s.Voice = "https://example.com/v1", "model", "voice"
@@ -43,18 +43,75 @@ func TestSpeechCredentialIsolation(t *testing.T) {
 	}
 	edit.Credentials["key"] = ""
 	edit.Service.BaseURL = "https://changed.example/v1"
-	if err := a.saveSpeech(edit, false); err == nil {
-		t.Fatal("old credential reused")
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	var target, auth string
+	http.DefaultTransport = directionTransport(func(r *http.Request) (*http.Response, error) {
+		target, auth = r.URL.String(), r.Header.Get("Authorization")
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ID3clip"))}, nil
+	})
+	preview := a.speechSynthesizer(t.Context(), edit, "en", 1, true)
+	if _, err := preview(t.Context(), "sample"); err != nil || target != edit.Service.BaseURL+"/audio/speech" || auth != "Bearer sample-secret" || a.cfg.Speech.Services[0].BaseURL != s.BaseURL {
+		t.Fatal("preview lost the saved key or committed the draft", err)
+	}
+	if err := a.saveSpeech(edit, false); err != nil || a.cfg.Speech.Engine != s.ID || !a.cfg.Speech.Services[0].Equal(edit.Service) || len(k.writes) != 1 {
+		t.Fatal("editing the address changed selection or rewrote the key", err)
 	}
 	edit.Credentials["key"] = "changed-secret"
-	if err := a.saveSpeech(edit, false); err != nil || a.cfg.Speech.Engine != config.SystemSpeech {
-		t.Fatal("changed address did not reset selection", err)
+	edit.Service.BaseURL = "https://other.example/v1"
+	if err := a.saveSpeech(edit, false); err != nil || a.cfg.Speech.Engine != s.ID || k.values[s.KeyName()] != "changed-secret" {
+		t.Fatal("explicit key replacement lost the selection or key", err)
+	}
+	// A draft moved to loopback may drop authentication without losing selection.
+	localEdit := settings.SpeechEdit{Service: s, Cleared: map[string]bool{"key": true}}
+	localEdit.Service.BaseURL = "http://localhost:8787/v1"
+	if len(a.speechIssues()[s.ID].Stored) != 1 {
+		t.Fatal("missing saved credential in editor")
+	}
+	auth = "unexpected"
+	if _, err := a.speechSynthesizer(t.Context(), localEdit, "en", 1, true)(t.Context(), "sample"); err != nil || auth != "" || k.values[s.KeyName()] != "changed-secret" {
+		t.Fatal("draft removal sent or deleted the saved key", err)
+	}
+	if err := a.saveSpeech(localEdit, false); err != nil || a.cfg.Speech.Engine != s.ID || k.values[s.KeyName()] != "" || len(a.speechIssues()[s.ID].Stored) != 0 {
+		t.Fatal("clearing an optional key changed selection or left a saved key", err)
+	}
+	localEdit.Cleared = nil
+	localEdit.Credentials = map[string]string{"key": "local-key"}
+	if err := a.saveSpeech(localEdit, false); err != nil {
+		t.Fatal(err)
+	}
+	if status := a.speechIssues()[s.ID]; status.Issue != "" || len(status.Stored) != 1 || status.Stored[0] != "key" {
+		t.Fatal("saved optional key cannot be cleared from the local account")
+	}
+	local := a.settings().Clone()
+	local.Speech.Engine = config.SystemSpeech
+	if err := a.updateSettings(local); err != nil {
+		t.Fatal(err)
 	}
 	if err := a.updateSettings(cfg); err == nil {
 		t.Fatal("stale service enabled")
 	}
 	if err := a.saveSpeech(edit, true); err != nil || k.values[s.KeyName()] != "" {
 		t.Fatal("delete left key", err)
+	}
+}
+
+func TestSpeechRegionEdit(t *testing.T) {
+	// A resource region is editable on the same Azure account. A new account
+	// in that region must still provide its own key.
+	a, k := ocrApp(t)
+	s := config.NewProviderSpeech(config.SpeechAzure)
+	s.Region = "eastasia"
+	a.cfg.Speech.Services = []config.SpeechService{s}
+	a.cfg.Speech.Engine = s.ID
+	k.values[s.KeyName()] = "azure-key"
+	s.Region = "westus"
+	if err := a.saveSpeech(settings.SpeechEdit{Service: s}, false); err != nil || a.cfg.Speech.Engine != s.ID || a.cfg.Speech.Services[0].Region != s.Region || len(k.writes) != 0 {
+		t.Fatal("region change reset the account or rewrote its key", err)
+	}
+	s.ID = config.NewProviderSpeech(config.SpeechAzure).ID
+	if err := a.saveSpeech(settings.SpeechEdit{Service: s}, false); err == nil {
+		t.Fatal("new Azure account inherited a key")
 	}
 }
 
@@ -70,11 +127,11 @@ func TestSpeechCredentialIssues(t *testing.T) {
 	store.values[cloud.CredentialName("appkey")] = "account"
 	store.failRead = other.KeyName()
 	issues := a.speechIssues()
-	if len(issues) != 2 || !strings.Contains(issues[cloud.ID], "待配置") || !strings.Contains(issues[other.ID], "无法读取") {
+	if len(issues) != 2 || !strings.Contains(issues[cloud.ID].Issue, "待配置") || !strings.Contains(issues[other.ID].Issue, "无法读取") {
 		t.Fatalf("unexpected credential status: %v", issues)
 	}
 	store.values[cloud.CredentialName("secret")] = "secret"
-	if issue := a.speechIssues()[cloud.ID]; issue != "" {
+	if issue := a.speechIssues()[cloud.ID].Issue; issue != "" {
 		t.Fatalf("complete account still pending: %s", issue)
 	}
 }
@@ -215,6 +272,13 @@ func TestSpeechPluginLifecycle(t *testing.T) {
 	names := keys.ForSpeech(s)
 	if len(names) != 1 || k.values[names[0]] != "tts-secret" {
 		t.Fatal("missing speech secret")
+	}
+	// Editing a plugin option must keep its account and permissions intact.
+	s.Plugin = s.Plugin.WithValues(plugin.Encode(map[string]string{"model": "new"}))
+	must(a.saveSpeech(settings.SpeechEdit{Service: s}, false))
+	cfg = a.settings().Clone()
+	if cfg.Speech.Engine != s.ID || cfg.Speech.Services[0].Plugin != s.Plugin || p.NetworkAllowed() {
+		t.Fatal("plugin option edit changed activation or network permissions")
 	}
 	creds, err := a.speechCredentials(settings.SpeechEdit{Service: s})
 	must(err)
@@ -393,4 +457,51 @@ func TestSpeechRestoreAccountAndUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(s, "local-key")
+}
+
+func TestSpeechClearCredential(t *testing.T) {
+	// Neither voice discovery nor playback should fall back to a key marked for removal.
+	a, k := ocrApp(t)
+	s := config.NewProviderSpeech(config.SpeechAzure)
+	s.Region = "eastasia"
+	a.cfg.Speech.Services, a.cfg.Speech.Engine = []config.SpeechService{s}, s.ID
+	k.values[s.KeyName()] = "saved"
+	edit := settings.SpeechEdit{Service: s, Cleared: map[string]bool{"key": true}}
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = directionTransport(func(*http.Request) (*http.Response, error) {
+		t.Error("sent request without required credentials")
+		return nil, fmt.Errorf("unexpected request")
+	})
+	if _, err := a.speechVoices(t.Context(), edit); err == nil {
+		t.Fatal("loaded voices with a cleared key")
+	}
+	if _, err := a.speechSynthesizer(t.Context(), edit, "en", 1, true)(t.Context(), "sample"); err == nil || k.values[s.KeyName()] != "saved" {
+		t.Fatal("preview used or deleted the saved key")
+	}
+	if err := a.saveSpeech(edit, false); err != nil {
+		t.Fatal(err)
+	}
+	status := a.speechIssues()[s.ID]
+	if a.cfg.Speech.Engine != config.SystemSpeech || status.Issue == "" || len(status.Stored) != 0 || k.values[s.KeyName()] != "" {
+		t.Fatal("clearing a required key did not switch to system speech and retain the pending service")
+	}
+}
+
+func TestSpeechClearOneOfTwoRequiredCredentials(t *testing.T) {
+	// Clearing one key must not silently waive a different missing field when saving other edits.
+	a, k := ocrApp(t)
+	s := config.NewProviderSpeech(config.SpeechYoudao)
+	a.cfg.Speech.Services = []config.SpeechService{s}
+	key := s.CredentialName("appkey")
+	k.values[key] = "saved"
+	edit := settings.SpeechEdit{Service: s, Cleared: map[string]bool{"appkey": true}}
+	edit.Service.Name = "renamed"
+	if err := a.saveSpeech(edit, false); err == nil || k.values[key] != "saved" || !a.cfg.Speech.Services[0].Equal(s) {
+		t.Fatal("clearing the app ID bypassed validation of the missing secret")
+	}
+	edit.Service = s
+	if err := a.saveSpeech(edit, false); err != nil || k.values[key] != "" {
+		t.Fatal("could not revoke the remaining credential without editing settings", err)
+	}
 }

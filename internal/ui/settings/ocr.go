@@ -1,9 +1,7 @@
 package settings
 
 import (
-	"cmp"
 	"context"
-	"maps"
 	"net/url"
 	"strings"
 
@@ -14,12 +12,6 @@ import (
 	"sotto/internal/ui/shared"
 	"sotto/internal/usermessage"
 )
-
-// OCREdit carries only freshly typed credentials. Saved values stay in the keyring.
-type OCREdit struct {
-	Service     config.OCRService
-	Credentials map[string]string
-}
 
 type ocrEditor struct {
 	magpie   bool
@@ -50,7 +42,7 @@ func (v *View) editOCR(s config.OCRService) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.closeOCREditorLocked()
-	v.ocrEditor = &ocrEditor{edit: OCREdit{Service: s, Credentials: make(map[string]string)}}
+	v.ocrEditor = &ocrEditor{edit: newEngineEdit(s)}
 	if _, exists := v.settings.OCR.Find(s.ID); !exists && s.Provider == config.OCROpenAI {
 		v.ensureMagpieLocked()
 	}
@@ -131,7 +123,7 @@ func (v *View) renderOCR(c *ui.Context, p settingsPalette, goos string) {
 					continue
 				}
 				summary, _ := ocrServiceHint(s)
-				issue := issues[s.ID]
+				issue := issues[s.ID].Issue
 				if err := s.Validate(); err != nil {
 					issue = usermessage.Format("配置不完整", err)
 				} else if loading && !s.CredentialFields().Complete(nil) {
@@ -159,11 +151,11 @@ func ocrServiceHint(s config.OCRService) (summary, action string) {
 
 func (v *View) renderOCRDialog(c *ui.Context, p settingsPalette) {
 	v.mu.Lock()
-	editor, cfg, magpie := v.ocrEditor, v.settings.OCR, v.magpie
+	editor, cfg, magpie, status := v.ocrEditor, v.settings.OCR, v.magpie, v.ocrIssues
 	var draft ocrEditor
 	if editor != nil {
 		draft = *editor
-		draft.edit.Credentials = maps.Clone(editor.edit.Credentials)
+		draft.edit = editor.edit.clone()
 	}
 	v.mu.Unlock()
 	if editor == nil {
@@ -178,6 +170,7 @@ func (v *View) renderOCRDialog(c *ui.Context, p settingsPalette) {
 	}
 	s := draft.edit.Service
 	old, exists := cfg.Find(s.ID)
+	s.BaseURL = normalizedBaseURL(s.BaseURL)
 	if draft.deleting && exists {
 		v.renderOCRDeletion(c, p, old, editor)
 		return
@@ -203,11 +196,14 @@ func (v *View) renderOCRDialog(c *ui.Context, p settingsPalette) {
 		scrollH := maxH - 178
 		ui.Scroll(c.Key("ocr-fields:" + s.ID)).FillWidth().MaxHeight(max(float32(100), scrollH)).Children(func() {
 			ui.Column(c).FillWidth().Padding(2, 12, 2, 2).Gap(10).Children(func() {
-				v.renderOCRFields(c, p, old, editor, draft, magpie)
+				v.renderOCRFields(c, p, old, editor, draft, magpie, status[s.ID])
 			})
 		})
 		ui.Box(c).FillWidth().Height(1).Background(p.divider)
 		message, color := "测试仅发送内置示例图，可能产生费用。凭证保存在系统密钥环中。", p.muted
+		if cfg.Engine == s.ID && len(draft.edit.Cleared) > 0 && s.CredentialFields().ClearsRequired(draft.edit.Cleared) {
+			message, color = "保存后将清除必填凭证，并切回本机识别", p.warning
+		}
 		if draft.result != "" {
 			message, color = draft.result, p.success
 			if draft.failed {
@@ -275,7 +271,7 @@ func (v *View) renderOCRCatalog(c *ui.Context, p settingsPalette, cfg config.OCR
 	})
 }
 
-func (v *View) renderOCRFields(c *ui.Context, p settingsPalette, old config.OCRService, editor *ocrEditor, draft ocrEditor, magpie magpieStatus) {
+func (v *View) renderOCRFields(c *ui.Context, p settingsPalette, old config.OCRService, editor *ocrEditor, draft ocrEditor, magpie magpieStatus, status EngineCredentialStatus) {
 	s, busy, exists := draft.edit.Service, draft.saving, old.ID != ""
 	update := func(change func(*OCREdit)) {
 		v.mu.Lock()
@@ -287,13 +283,16 @@ func (v *View) renderOCRFields(c *ui.Context, p settingsPalette, old config.OCRS
 		editor.result = ""
 		change(&editor.edit)
 	}
+	s.BaseURL = normalizedBaseURL(s.BaseURL)
 	def := s.Definition()
 	showConsole := def.Console != "" && (s.Provider != config.OCROpenAI || officialOpenAIEndpoint(s.BaseURL))
-	normalized := draft.edit.normalized().Service
-	endpointChanged := exists && !old.CanReuseCredentials(normalized)
-	local := def.Vision && normalized.LocalEndpoint()
+	reuse := exists && old.CanReuseCredentials(s)
+	local := def.Vision && s.LocalEndpoint()
+	if !reuse {
+		status = EngineCredentialStatus{}
+	}
 	field := func(f serviceEditorField, set func(*OCREdit, string)) {
-		v.renderServiceField(c.Key(f.label), p, s.ID, f, busy, func(value string) {
+		renderServiceField(c.Key(f.label), p, f, busy, func(value string) {
 			update(func(e *OCREdit) { set(e, value) })
 		})
 	}
@@ -305,7 +304,7 @@ func (v *View) renderOCRFields(c *ui.Context, p settingsPalette, old config.OCRS
 		})
 	} else if def.Vision {
 		field(serviceEditorField{label: "服务名称", optional: true, placeholder: "默认显示服务类型", value: s.Name}, func(e *OCREdit, x string) { e.Service.Name = x })
-		base := serviceEditorField{label: "Base URL", placeholder: def.DefaultBaseURL, value: s.BaseURL}
+		base := serviceEditorField{label: "Base URL", placeholder: def.DefaultBaseURL, value: draft.edit.Service.BaseURL}
 		if !exists && draft.canUseMagpie() {
 			v.magpieLink(&base, magpie, draft.magpie, func() {
 				update(func(*OCREdit) { editor.useMagpie(magpie.gateway) })
@@ -333,24 +332,21 @@ func (v *View) renderOCRFields(c *ui.Context, p settingsPalette, old config.OCRS
 		}
 		settingsDescription(c, hint, p.muted)
 	}
-	fields := normalized.CredentialFields()
+	fields := s.CredentialFields()
+	changed := normalizedBaseURL(old.BaseURL) != s.BaseURL
 	hasOptional := false
 	for i, spec := range fields {
 		hasOptional = hasOptional || spec.Optional
-		f := serviceEditorField{label: spec.Label, credential: spec.Name, help: spec.Help, optional: spec.Optional, value: draft.edit.Credentials[spec.Name]}
-		switch {
-		case exists && !endpointChanged:
-			f.placeholder = "已保存凭证时可留空沿用"
-		case local && spec.Optional:
-			f.placeholder = "仅在本机服务需要认证时填写"
-		default:
-			f.placeholder = cmp.Or(spec.Placeholder, "请输入 "+spec.Label)
-		}
+		f := draft.edit.credentialField(spec, status, local, changed, func() {
+			update(func(e *OCREdit) { e.toggleRemoval(spec.Name) })
+		})
 		if showConsole && i == 0 {
 			f.link = consoleCaption
 			f.onLink = func() { v.openKeyPageAsync(v.actions.OpenOCRKeyPage, s.Provider) }
 		}
-		field(f, func(e *OCREdit, x string) { e.Credentials[spec.Name] = x })
+		field(f, func(e *OCREdit, x string) {
+			e.setCredential(spec.Name, x)
+		})
 	}
 	if def.Vision {
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
@@ -364,7 +360,7 @@ func (v *View) renderOCRFields(c *ui.Context, p settingsPalette, old config.OCRS
 			}
 		})
 	}
-	if endpointChanged && s.Provider == plugin.Provider {
+	if exists && !reuse && s.Provider == plugin.Provider {
 		message := "插件配置已更改"
 		if !fields.Complete(nil) {
 			message += "，请重新填写必填凭证"
@@ -373,8 +369,6 @@ func (v *View) renderOCRFields(c *ui.Context, p settingsPalette, old config.OCRS
 			message += "，选填凭证留空保存将清除原值"
 		}
 		settingsDescription(c, message+"，使用中的服务需重新启用", p.warning)
-	} else if endpointChanged {
-		settingsDescription(c, "地址已更改，原凭证不会沿用，使用中的服务需重新启用", p.warning)
 	}
 }
 
@@ -403,10 +397,10 @@ func (v *View) renderOCRDeletion(c *ui.Context, p settingsPalette, s config.OCRS
 	})
 }
 
-func (e OCREdit) normalized() OCREdit {
-	e.Credentials = maps.Clone(e.Credentials)
+func normalizedOCREdit(e OCREdit) OCREdit {
+	e = e.snapshot()
 	e.Service.Name = strings.TrimSpace(e.Service.Name)
-	e.Service.BaseURL = strings.TrimRight(strings.TrimSpace(e.Service.BaseURL), "/")
+	e.Service.BaseURL = normalizedBaseURL(e.Service.BaseURL)
 	e.Service.Model = strings.TrimSpace(e.Service.Model)
 	e.Service.Prompt.Recognize = strings.TrimSpace(e.Service.Prompt.Recognize)
 	return e
@@ -420,7 +414,7 @@ func (v *View) writeOCR(editor *ocrEditor, remove bool) {
 	}
 	editor.stopProbe()
 	editor.saving = true
-	edit := editor.edit.normalized()
+	edit := normalizedOCREdit(editor.edit)
 	v.enqueueSettingsWriteLocked(v.settings, func() error {
 		var err error
 		action := "保存失败"
@@ -437,17 +431,9 @@ func (v *View) writeOCR(editor *ocrEditor, remove bool) {
 			return err
 		}
 		if err == nil {
-			// A successful save has already checked this account's credentials.
-			// Publish a new map because the current frame may still read the old one.
-			if v.ocrIssues == nil {
-				// The first check had not returned yet; reread every account
-				// instead of leaving the page in its loading state.
-				v.refreshOCRCredentialsLocked()
-			} else {
-				issues := maps.Clone(v.ocrIssues)
-				delete(issues, edit.Service.ID)
-				v.ocrIssues = issues
-			}
+			// Saving can now leave a service incomplete or remove an optional key.
+			v.ocrIssues = nil
+			v.refreshOCRCredentialsLocked()
 			v.closeOCREditorLocked()
 		} else {
 			editor.result = usermessage.Format(action, err)
@@ -466,7 +452,7 @@ func (v *View) testOCR(editor *ocrEditor) {
 	ctx, cancel := context.WithCancel(context.Background())
 	editor.probe, editor.cancel = ctx, cancel
 	editor.result = ""
-	edit := editor.edit.normalized()
+	edit := normalizedOCREdit(editor.edit)
 	go func() {
 		defer cancel()
 		err := v.actions.TestOCR(ctx, edit)

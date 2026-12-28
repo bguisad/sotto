@@ -34,7 +34,7 @@ func (v *View) renderConnectionFields(c *ui.Context, p settingsPalette, svc stri
 		name, baseURL = opts.Name, opts.BaseURL
 	}
 	if def.InstancePrefix != "" {
-		v.renderServiceField(c.Key("name"), p, svc, serviceEditorField{
+		renderServiceField(c.Key("name"), p, serviceEditorField{
 			label: "服务名称", optional: true, help: "显示在左侧列表、译文卡片与历史记录中",
 			placeholder: def.Name, value: draftValue(draft.name, name),
 		}, locked, func(value string) { v.editServiceName(svc, value) })
@@ -75,7 +75,7 @@ func (v *View) renderConnectionFields(c *ui.Context, p settingsPalette, svc stri
 		if opts == nil && draft.canUseMagpie(svc) {
 			v.magpieLink(&base, magpie, draft.magpie, func() { v.fillMagpieService(svc, magpie.gateway) })
 		}
-		v.renderServiceField(c.Key("baseURL"), p, svc, base, locked, func(value string) { v.editServiceBaseURL(svc, value) })
+		renderServiceField(c.Key("baseURL"), p, base, locked, func(value string) { v.editServiceBaseURL(svc, value) })
 	}
 	if address.Resolve != nil && !address.AfterCredentials {
 		renderAddress()
@@ -92,7 +92,7 @@ func (v *View) renderConnectionFields(c *ui.Context, p settingsPalette, svc stri
 			field.optional, field.help = true, "留空恢复默认模型"
 			field.placeholder = def.Defaults.Model
 		}
-		v.renderServiceField(c.Key("model"), p, svc, field, locked, func(value string) { v.editServiceModel(svc, value) })
+		renderServiceField(c.Key("model"), p, field, locked, func(value string) { v.editServiceModel(svc, value) })
 	}
 
 	for _, field := range def.Selects {
@@ -110,22 +110,20 @@ func (v *View) renderConnectionFields(c *ui.Context, p settingsPalette, svc stri
 		field := serviceEditorField{
 			credential: spec.Name, label: spec.Label, optional: spec.Optional,
 			help: spec.Help, placeholder: spec.Placeholder, value: edit.value,
-			stored: slices.Contains(stored, spec.Name), remove: edit.remove,
+			remove: edit.remove,
 		}
-		if field.stored {
+		if slices.Contains(stored, spec.Name) {
+			field.onToggle = func() { v.toggleCredentialRemoval(svc, spec.Name) }
 			field.placeholder = "已保存，留空保留"
 			if field.help == "" {
 				field.help = "凭证已加密保存在系统密钥环中"
 			}
 		}
-		if field.remove {
-			field.placeholder, field.value = "保存后清除", ""
-		}
 		if i == 0 && console != "" {
 			field.link = consoleCaption
 			field.onLink = func() { v.openKeyPageAsync(v.actions.OpenKeyPage, console) }
 		}
-		v.renderServiceField(c.Key(spec.Name), p, svc, field, locked, func(value string) {
+		renderServiceField(c.Key(spec.Name), p, field, locked, func(value string) {
 			v.editServiceCredential(svc, spec.Name, value)
 		})
 	}
@@ -164,7 +162,8 @@ type serviceEditorField struct {
 	credential, label, help, placeholder, value string
 	link                                        string
 	onLink                                      func()
-	optional, stored, remove                    bool
+	onToggle                                    func()
+	optional, remove                            bool
 }
 
 func renderServiceFieldLabel(c *ui.Context, p settingsPalette, label string, optional bool) ui.Element {
@@ -178,7 +177,10 @@ func renderServiceFieldLabel(c *ui.Context, p settingsPalette, label string, opt
 	return hint
 }
 
-func (v *View) renderServiceField(c *ui.Context, p settingsPalette, svc string, field serviceEditorField, locked bool, onChange func(string)) {
+func renderServiceField(c *ui.Context, p settingsPalette, field serviceEditorField, locked bool, onChange func(string)) {
+	if field.remove {
+		field.placeholder, field.value = "保存后清除", ""
+	}
 	ui.Column(c).FillWidth().Gap(4).Children(func() {
 		var hint ui.Element
 		ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Children(func() {
@@ -218,14 +220,12 @@ func (v *View) renderServiceField(c *ui.Context, p settingsPalette, svc string, 
 			if input.Changed() && !locked {
 				onChange(field.value)
 			}
-			if field.stored {
+			if field.onToggle != nil {
 				action := "清除"
 				if field.remove {
 					action = "撤销清除"
 				}
-				p.button(c.Key("remove"), action, locked, func() {
-					v.toggleCredentialRemoval(svc, field.credential)
-				}).Label(action + field.label)
+				p.button(c.Key("remove"), action, locked, field.onToggle).Label(action + field.label)
 			}
 		})
 		if field.help != "" {

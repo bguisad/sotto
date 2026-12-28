@@ -16,10 +16,10 @@ func (ConfigSvc) OpenOCRKeyPage(provider string) error {
 	return openCredentialPage(config.OCRService{Provider: provider}.Definition().Console, provider)
 }
 
-func (a *application) ocrCredentialIssues() map[string]string {
+func (a *application) ocrCredentialIssues() map[string]settings.EngineCredentialStatus {
 	a.configWriteMu.Lock()
 	defer a.configWriteMu.Unlock()
-	return engineCredentialIssues(a.keys, a.settings().OCR.Services)
+	return engineCredentialStatus(a.keys, a.settings().OCR.Services)
 }
 
 func (a *application) screenshotEngine(cfg config.OCRSettings) *ocr.Screenshot {
@@ -43,56 +43,24 @@ func (a *application) screenshotEngine(cfg config.OCRSettings) *ocr.Screenshot {
 	})
 }
 
-// The caller holds configWriteMu. Built-in endpoint changes and different
-// plugin packages must not inherit stored credentials.
+// Callers hold configWriteMu while resolving the account and its saved credentials.
 func (a *application) ocrCredentials(ctx context.Context, edit settings.OCREdit) (ocr.Credentials, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	s := edit.Service
-	if err := s.Validate(); err != nil {
-		return nil, err
-	}
 	old, exists := a.settings().OCR.Find(s.ID)
-	reuse := exists && old.CanReuseCredentials(s)
-	fields := s.CredentialFields()
-	creds, err := a.accountCredentials(s.ID, fields, edit.Credentials, reuse)
-	if err != nil {
-		return nil, err
-	}
-	if !fields.Complete(creds.Get) {
-		if exists && !reuse {
-			if !s.Plugin.IsZero() {
-				return nil, usermessage.New("插件配置已更改，请重新填写必填凭证")
-			}
-			return nil, usermessage.New("更改地址后请重新输入 API Key")
-		}
-		return nil, usermessage.New("请填写完整的文字识别服务凭证")
-	}
-	return creds, nil
+	return accountCredentials(a.keys, edit, s.CredentialFields(), exists && old.CanReuseCredentials(s))
 }
 
 func (a *application) saveOCR(edit settings.OCREdit) error {
 	a.configWriteMu.Lock()
 	defer a.configWriteMu.Unlock()
-	creds, err := a.ocrCredentials(context.Background(), edit)
+	next := a.settings()
+	writes, err := stageEngineEdit(a.keys, &next.OCR.Services, &next.OCR.Engine, config.Default().OCR.Engine, edit)
 	if err != nil {
 		return err
 	}
-	next := a.settings()
-	next.OCR.Services = slices.Clone(next.OCR.Services)
-	s := edit.Service
-	idx := slices.IndexFunc(next.OCR.Services, func(item config.OCRService) bool { return item.ID == s.ID })
-	reuse := idx >= 0 && next.OCR.Services[idx].CanReuseCredentials(s)
-	if idx < 0 {
-		next.OCR.Services = append(next.OCR.Services, s)
-	} else {
-		if next.OCR.Engine == s.ID && !reuse {
-			next.OCR.Engine = config.Default().OCR.Engine
-		}
-		next.OCR.Services[idx] = s
-	}
-	writes := accountWrites(s.ID, creds, edit.Credentials, reuse)
 	return a.commitService(next, true, writes)
 }
 
