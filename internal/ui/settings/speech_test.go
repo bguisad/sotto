@@ -69,7 +69,7 @@ func TestSpeechSettingsPlayback(t *testing.T) {
 	if !ok {
 		t.Fatal("missing speech rate slider")
 	}
-	tt.ClickAt(slider.X+slider.W-2, slider.Y+slider.H/2)
+	tt.ClickAt(ui.Point{X: slider.X + slider.W - 2, Y: slider.Y + slider.H/2})
 	drainSettingsTasks(v)
 	tt.Frame()
 	if stops != 3 || saved.Rate == previewRate {
@@ -82,6 +82,66 @@ func TestSpeechSettingsPlayback(t *testing.T) {
 	click("通用")
 	if stops != 4 {
 		t.Fatal("preview survived navigation")
+	}
+}
+
+// Rebuilding the cancel button when synthesis finished lost the release
+// and left the sample playing after the user clicked to stop it.
+func TestSpeechPreviewStopDuringSynthesis(t *testing.T) {
+	for _, menu := range []bool{false, true} {
+		name := "有道智云"
+		if menu {
+			name = "有小美 · 美式英语"
+		}
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Speech.Services = []config.SpeechService{config.NewProviderSpeech(config.SpeechYoudao)}
+			var progress func(bool)
+			var finish func(error)
+			var starts, stops int
+			v := NewView(TabSpeech, cfg, Actions{
+				PreviewSpeech: func(_ SpeechEdit, _, _ string, _ float64, waiting func(bool), done func(error)) func() {
+					starts++
+					progress, finish = waiting, done
+					return func() { stops++ }
+				},
+			})
+			defer v.Dispose()
+			tt := ui.NewTester(v.Render, 820, 660)
+			defer tt.Close()
+			if menu {
+				settingsClick(t, tt, "编辑 有道智云")
+				settingsClick(t, tt, "自动匹配语言")
+			}
+			settingsClick(t, tt, "试听 "+name)
+			progress(true)
+			tt.Frame()
+			button, ok := tt.Find("取消合成 " + name)
+			if !ok {
+				t.Fatal("missing cancel button")
+			}
+			tt.Press(button.Center(), 0)
+			progress(false)
+			tt.Frame()
+			tt.Release(button.Center())
+			tt.Frame()
+			if starts != 1 || stops != 1 {
+				t.Fatalf("starts %d, stops %d", starts, stops)
+			}
+			// A release after natural completion must not start another preview.
+			settingsClick(t, tt, "试听 "+name)
+			tt.Press(button.Center(), 0)
+			synctest.Test(t, func(t *testing.T) {
+				finish(nil)
+				synctest.Wait()
+			})
+			tt.Release(button.Center())
+			tt.Frame()
+			if starts != 2 || stops != 1 {
+				t.Fatalf("release after completion: starts %d, stops %d", starts, stops)
+			}
+			checkSettingsBindings(t, tt)
+		})
 	}
 }
 
@@ -167,7 +227,7 @@ func TestSpeechDraft(t *testing.T) {
 	}
 	// A missing ID should leave a discoverable control without sending a request.
 	play := bounds("试听 默认音色")
-	tt.ClickAt(play.X+play.W/2, play.Y+play.H/2)
+	tt.ClickAt(ui.Point{X: play.X + play.W/2, Y: play.Y + play.H/2})
 	if sample != "" {
 		t.Fatal("preview sent without a voice ID")
 	}
@@ -372,7 +432,7 @@ func TestSpeechVoiceAudition(t *testing.T) {
 		if !ok {
 			t.Fatalf("missing voice %q", name)
 		}
-		tt.Move(r.X+6, r.Y+r.H/2)
+		tt.MoveTo(ui.Point{X: r.X + 6, Y: r.Y + r.H/2})
 		tt.Frame()
 	}
 	click("编辑 有道智云")
@@ -426,7 +486,7 @@ func TestSpeechVoiceAudition(t *testing.T) {
 	}
 	click("英语音色")
 	click("试听 有小美 · 美式英语")
-	tt.ClickAt(10, 10)
+	tt.ClickAt(ui.Point{X: 10, Y: 10})
 	tt.Frame()
 	if stops != 5 {
 		t.Fatal("dismissing the voice menu left a candidate playing")
@@ -511,6 +571,12 @@ func TestSpeechRestoreLanguageDefault(t *testing.T) {
 	click("编辑 有道智云")
 	// The automatic option must bypass both the explicit default and the English override.
 	click("有小英 · 英式英语")
+	// The select centers its current choice. Scroll back to the automatic option.
+	menu, ok := tt.Find("选择音色")
+	if !ok {
+		t.Fatal("missing voice menu")
+	}
+	tt.Scroll(ui.Point{X: menu.X + menu.W/2, Y: menu.Y + menu.H/2}, 0, -menu.H)
 	click("试听 自动匹配语言")
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()

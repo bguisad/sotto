@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"sotto/internal/config"
@@ -208,7 +209,7 @@ func TestHistoryBrowseWithArrowKeysAndCopyFirstTranslation(t *testing.T) {
 			case "original row":
 				h.click("newer original")
 			case "panel background":
-				h.ui.ClickAt(DefaultWidth*3/4, DefaultHeight*3/4)
+				h.ui.ClickAt(ui.Point{X: DefaultWidth * 3 / 4, Y: DefaultHeight * 3 / 4})
 			}
 			if h.ui.Focused(searchLabel) != (focus == "empty search") {
 				t.Fatal("unexpected search focus before keyboard navigation")
@@ -252,10 +253,12 @@ func TestHistoryCustomProviderLabelAndCopyAfterRemoval(t *testing.T) {
 		t.Fatal("saved result did not use its custom display name")
 	}
 	h.cfg.Services[0].Name = "New name"
+	h.view.Refresh()
 	h.ui.Frame()
 	h.click("复制 New name 译文")
 	h.cfg.Services.RemoveOrReset(id)
 	h.providers = nil
+	h.view.Refresh()
 	h.ui.Frame()
 	if _, ok := h.ui.Find("重译 OpenAI 兼容 译文"); ok {
 		t.Fatal("removed provider still offers retry")
@@ -310,8 +313,9 @@ func TestHistoryProviderCopyDoubleClickAndEscape(t *testing.T) {
 	if !ok {
 		t.Fatal("original row missing")
 	}
-	h.ui.ClickAt(rect.X+6, rect.Y+8)
-	h.ui.ClickAt(rect.X+6, rect.Y+8)
+	h.ui.ClickAt(ui.Point{X: rect.X + 6, Y: rect.Y + 8})
+	h.ui.PressButton(ui.Point{X: rect.X + 6, Y: rect.Y + 8}, 0, 2)
+	h.ui.Release(ui.Point{X: rect.X + 6, Y: rect.Y + 8})
 	h.settle()
 	if len(h.copied) != 3 || h.copied[2] != "回想起来" || h.closed != 1 {
 		t.Fatalf("double-click copied %q, closed %d windows", h.copied, h.closed)
@@ -497,6 +501,34 @@ func TestHistoryClearConfirmation(t *testing.T) {
 	}
 }
 
+// A pending detail read could retarget a held Delete button to the next entry.
+func TestHistoryDeletePressDuringNavigation(t *testing.T) {
+	h := newHarness(t)
+	h.put("first", "第一条")
+	h.put("second", "第二条")
+	h.open()
+	defer h.ui.Close()
+	h.ui.Key(0, ui.KeyDown)
+	button, ok := h.ui.Find("删除此条历史")
+	if !ok || !h.ui.HasText("第二条") {
+		t.Fatal("previous detail missing while navigation is pending")
+	}
+	h.ui.Press(button.Center(), 0)
+	h.settle()
+	if !h.ui.HasText("第一条") {
+		t.Fatal("new detail did not arrive during the press")
+	}
+	h.ui.Release(button.Center())
+	h.settle()
+	if n, err := h.store.Count(t.Context()); err != nil || n != 2 {
+		t.Fatalf("stale release left %d entries, err=%v", n, err)
+	}
+	h.click("删除此条历史")
+	if n, err := h.store.Count(t.Context()); err != nil || n != 1 || !h.ui.HasText("第二条") {
+		t.Fatalf("fresh click left %d entries, err=%v, detail=%v", n, err, h.ui.Texts())
+	}
+}
+
 func TestHistoryDeletionDropsQueuedRetryFeedback(t *testing.T) {
 	for _, clearAll := range []bool{false, true} {
 		h := newHarness(t)
@@ -588,6 +620,7 @@ func TestHistoryMenuOffersOnlyEnabledProvidersAndLinksToSettings(t *testing.T) {
 		t.Fatalf("keyboard chose %q, want Google", chosen)
 	}
 	h.providers = nil
+	h.view.Refresh()
 	h.ui.Frame()
 	h.click("启用翻译源")
 	if h.openedServices != 1 || !h.ui.HasText("保存的译文") {
@@ -740,7 +773,9 @@ func TestHistoryDropsInFlightPageAfterReorder(t *testing.T) {
 		h.now = h.now.Add(time.Second)
 	}
 	h.open()
-	h.ui.Scroll(140, 305, 0, 3000)
+	h.ui.Scroll(ui.Point{X: 140, Y: 305}, 0, 3000)
+	// Paging runs after the virtual list has presented the scrolled rows.
+	h.ui.Advance(350 * time.Millisecond)
 	h.one() // The next page was read at the old revision, with its callback still queued.
 	h.put("original 00", "刚刚重译")
 	h.view.Refresh()
@@ -808,9 +843,10 @@ func TestHistoryDebounceSkipsIntermediateQueries(t *testing.T) {
 	h.put("apple", "苹果")
 	h.open()
 	h.ui.Type("a")
-	h.ui.Advance(60 * time.Millisecond)
+	// Type, Advance and Key each include a 16 ms frame. Keep the final key before the deadline.
+	h.ui.Advance(36 * time.Millisecond)
 	h.ui.Type("p")
-	h.ui.Advance(60 * time.Millisecond)
+	h.ui.Advance(36 * time.Millisecond)
 	h.ui.Key(0, ui.KeyEnter)
 	if len(h.work) != 0 || h.closed != 0 {
 		t.Fatal("an intermediate query or stale copy was dispatched")
@@ -994,7 +1030,7 @@ func TestHistorySelectionKeepsDetailUntilReplacementIsReady(t *testing.T) {
 
 func TestHistoryResultTypeControlsFormattingWithoutChangingText(t *testing.T) {
 	const text = "Memo\n/ˈmeməʊ/\nn. 备忘录\n示例：write a memo"
-	p := palette{mark: ui.Hex("#d4e6fe")}
+	p := palette{mark: s.Hex("#d4e6fe")}
 	// Identical multiline text can be a translation or a dictionary entry.
 	for _, resultType := range []history.ResultType{history.ResultText, history.ResultDictionary} {
 		spans := resultSpans(resultType, text, "MEMO", p)
@@ -1002,14 +1038,14 @@ func TestHistoryResultTypeControlsFormattingWithoutChangingText(t *testing.T) {
 		var matches []string
 		for _, span := range spans {
 			displayed.WriteString(span.Text)
-			if span.Background == p.mark {
+			if s.Resolve(span.Style).Background() == p.mark {
 				matches = append(matches, span.Text)
 			}
 		}
 		if displayed.String() != text || !slices.Equal(matches, []string{"Memo", "memo"}) {
 			t.Fatalf("type %d: display=%q, matches=%q", resultType, displayed.String(), matches)
 		}
-		if bold := spans[0].Weight == 600; bold != (resultType == history.ResultDictionary) {
+		if bold := s.Resolve(spans[0].Style).FontWeight() == 600; bold != (resultType == history.ResultDictionary) {
 			t.Fatalf("type %d: headword bold=%v", resultType, bold)
 		}
 	}
@@ -1024,14 +1060,14 @@ func TestHistoryDictionaryBookSummaryFormatting(t *testing.T) {
 		{"water\n本地词典：牛津高阶、柯林斯", true},
 		{"water\n本地词典：牛津高阶\n第二义项", false},
 	} {
-		p := palette{muted: ui.Hex("#5f5f5f"), mark: ui.Hex("#d4e6fe")}
+		p := palette{muted: s.Hex("#5f5f5f"), mark: s.Hex("#d4e6fe")}
 		var displayed strings.Builder
 		var matches []string
 		for _, span := range resultSpans(history.ResultDictionary, tc.text, "牛津", p) {
 			displayed.WriteString(span.Text)
-			if span.Background == p.mark {
+			if s.Resolve(span.Style).Background() == p.mark {
 				matches = append(matches, span.Text)
-				if (span.Color == p.muted) != tc.summary {
+				if (s.Resolve(span.Style).TextColor() == p.muted) != tc.summary {
 					t.Errorf("%q: highlighted book title has the wrong color", tc.text)
 				}
 			}
@@ -1083,13 +1119,13 @@ func TestHistoryCopyOriginalNamingChipsAndToastFeedback(t *testing.T) {
 	if !slices.Equal(h.copied, []string{"用户名称"}) || h.closed != 0 {
 		t.Fatalf("copy original: copied=%q, closed=%d", h.copied, h.closed)
 	}
-	if !h.ui.HasText("已复制原文") || h.view.copiedKey != "source" {
-		t.Fatalf("copy original feedback missing: key=%q, texts=%v", h.view.copiedKey, h.ui.Texts())
+	if !h.ui.HasText("已复制原文") || h.view.copiedKey.Peek() != "source" {
+		t.Fatalf("copy original feedback missing: key=%q, texts=%v", h.view.copiedKey.Peek(), h.ui.Texts())
 	}
 	h.ui.Advance(1600 * time.Millisecond)
 	h.ui.Frame()
-	if h.view.copiedKey != "" {
-		t.Fatalf("inline copy indicator did not expire: %q", h.view.copiedKey)
+	if h.view.copiedKey.Peek() != "" {
+		t.Fatalf("inline copy indicator did not expire: %q", h.view.copiedKey.Peek())
 	}
 
 	h.click("下划线：user_name")
@@ -1099,6 +1135,7 @@ func TestHistoryCopyOriginalNamingChipsAndToastFeedback(t *testing.T) {
 
 	// Respect configured CopyFormats when provided.
 	h.cfg.Translation.CopyFormats = []string{naming.Kebab}
+	h.view.Refresh()
 	h.ui.Frame()
 	if _, ok := h.ui.Find("下划线：user_name"); ok {
 		t.Fatal("disabled naming format chip is still visible")
@@ -1220,12 +1257,13 @@ func TestHistoryDateRolloverRecountsPage(t *testing.T) {
 	for i := range pageSize + 2 {
 		h.put(fmt.Sprintf("today %d", i), "result")
 	}
+	h.now = time.Date(2026, 11, 24, 23, 59, 59, 0, time.Local)
 	h.open()
 	if !h.ui.HasText("今天") {
 		t.Fatal("missing today's entries")
 	}
 	h.now = h.now.AddDate(0, 0, 1)
-	h.ui.Frame()
+	h.ui.Advance(time.Second)
 	h.settle()
 	if h.ui.HasText("今天") || !h.ui.HasText("近 3 天") || !h.ui.HasText(fmt.Sprint(pageSize+2)) {
 		t.Fatalf("stale counts after midnight: %v", h.ui.Texts())
@@ -1396,22 +1434,37 @@ func TestHistoryLongSourceCollapsesAndAutoExpandsOnHiddenSearchMatch(t *testing.
 	}
 }
 
+// A height-only resize used to discard the selection in the result text.
+func TestHistoryResultSelectionSurvivesHeightChange(t *testing.T) {
+	h := newHarness(t)
+	h.put("source", "first result", "second result")
+	h.open()
+	defer h.ui.Close()
+	h.click("second result")
+	h.ui.Key(ui.Cmd, ui.KeyA)
+	h.ui.Resize(DefaultWidth, DefaultHeight+40)
+	h.ui.Key(ui.Cmd, ui.KeyC)
+	if got := h.ui.Clipboard(); got != "second result" {
+		t.Fatalf("copied after resize: %q", got)
+	}
+}
+
 func TestHistorySourceDisclosureUpdatesOnResize(t *testing.T) {
 	h := newHarness(t)
 	const wideWidth = 960
 	h.put(strings.TrimSpace(strings.Repeat("one two three four five six seven eight nine ten ", 8)), "译文")
 	h.open()
-	h.ui.SetSize(wideWidth, DefaultHeight)
+	h.ui.Resize(wideWidth, DefaultHeight)
 	if h.ui.HasText("展开全文") {
 		t.Fatal("source should fit at the wider width")
 	}
 
 	// Measuring the previous frame's width left the disclosure stale until another redraw.
-	h.ui.SetSize(560, DefaultHeight)
+	h.ui.Resize(560, DefaultHeight)
 	if !h.ui.HasText("展开全文") {
 		t.Fatal("narrowing the window did not immediately reveal the disclosure")
 	}
-	h.ui.SetSize(wideWidth, DefaultHeight)
+	h.ui.Resize(wideWidth, DefaultHeight)
 	if h.ui.HasText("展开全文") {
 		t.Fatal("restoring the window width did not immediately hide the disclosure")
 	}
@@ -1432,7 +1485,7 @@ func TestHistoryLongResultCollapsesSecondaryProviders(t *testing.T) {
 	if h.ui.HasText(longSecond) || h.ui.HasText(shortThird) {
 		t.Fatalf("secondary providers were not collapsed by default: %v", h.ui.Texts())
 	}
-	h.ui.Scroll(500, 250, 0, 800)
+	h.ui.Scroll(ui.Point{X: 500, Y: 250}, 0, 800)
 	h.click("复制 Google 译文")
 	if !slices.Equal(h.copied, []string{longSecond}) {
 		t.Fatalf("copying collapsed secondary provider copied %q", h.copied)
@@ -1473,7 +1526,7 @@ func TestHistoryResultCollapseDefaultsFollowRefresh(t *testing.T) {
 	if h.ui.HasText(secondary) {
 		t.Fatal("secondary translation stayed expanded after the first result became long")
 	}
-	h.ui.Scroll(500, 250, 0, 800)
+	h.ui.Scroll(ui.Point{X: 500, Y: 250}, 0, 800)
 	h.click("折叠 Google")
 	if !h.ui.HasText(secondary) {
 		t.Fatal("could not manually expand the secondary translation")
@@ -1525,7 +1578,7 @@ func TestHistoryProviderMenuAlignmentAndToggle(t *testing.T) {
 				"zhipu", "baidu", "volcengine", "tencent", "youdao", "azure", "index-translate"}
 			h.put(tc.source, "你好世界")
 			h.open()
-			h.ui.SetSize(tc.width, tc.height)
+			h.ui.Resize(float32(tc.width), float32(tc.height))
 
 			// The provider popup previously used a wider fixed width that overflowed and shifted out of alignment with the trigger.
 			trigger, ok := h.ui.Find("换源翻译")
@@ -1549,7 +1602,7 @@ func TestHistoryProviderMenuAlignmentAndToggle(t *testing.T) {
 			if _, ok := h.ui.Find("有道查词与翻译 · 新增译文"); !ok {
 				t.Fatal("missing youdaoweb option in provider menu")
 			}
-			h.ui.ClickAt(trigger.X+trigger.W/2, trigger.Y+trigger.H/2)
+			h.ui.ClickAt(ui.Point{X: trigger.X + trigger.W/2, Y: trigger.Y + trigger.H/2})
 			if _, ok := h.ui.Find("换源翻译选项"); ok {
 				t.Fatal("second click on trigger did not close provider menu")
 			}
@@ -1588,7 +1641,7 @@ func TestHistoryPreview(t *testing.T) {
 	save("light")
 	h.ui.SetDark(true)
 	save("dark")
-	h.ui.SetSize(560, 360)
+	h.ui.Resize(560, 360)
 	h.ui.SetDark(false)
 	save("compact")
 	h.put("in retrospect", "回想起来", "读完这段说明后，可以作出更完整的判断。", "不确定性出现时仍然需要留有余地。")
@@ -1612,7 +1665,7 @@ func TestHistoryPreview(t *testing.T) {
 	}
 	h.view.Refresh()
 	h.settle()
-	h.ui.SetSize(DefaultWidth, DefaultHeight)
+	h.ui.Resize(DefaultWidth, DefaultHeight)
 	h.ui.SetDark(false)
 	h.ui.Key(ui.Cmd, ui.KeyA)
 	h.ui.Type("memo")
@@ -1620,6 +1673,7 @@ func TestHistoryPreview(t *testing.T) {
 	save("dictionary")
 	h.providers = []string{"google", "youdaoweb", "openai"}
 	h.cfg.Services.Find("openai").Prompt.Mode = config.Summarize
+	h.view.Refresh()
 	h.ui.Frame()
 	h.click("换源翻译")
 	save("providers")
@@ -1684,10 +1738,68 @@ func TestHistoryModeActions(t *testing.T) {
 	}
 	// Changing the active mode can offer another result from a previously used service.
 	h.cfg.Services.Find("openai").Prompt.Mode = config.Polish
+	h.view.Refresh()
 	h.ui.Frame()
 	h.click("换源翻译")
 	h.click("OpenAI · 润色 · 新增结果")
 	if retried != (history.Task{Provider: "openai", Mode: config.Polish}) {
 		t.Fatalf("new task = %+v", retried)
+	}
+}
+
+// A debounce from a dismissed session must not start work after reopening.
+func TestHistoryReopenCancelsSearch(t *testing.T) {
+	h := newHarness(t)
+	h.put("apple", "苹果")
+	h.open()
+	h.ui.Type("absent")
+	h.view.Dismiss()
+	h.view.Open()
+	h.ui.Frame()
+	h.settle()
+	h.ui.Advance(2 * searchDelay)
+	if len(h.work) != 0 || !h.ui.HasText("苹果") || !h.ui.Focused(searchLabel) {
+		t.Fatal("stale search ran in the reopened window")
+	}
+}
+
+// Remounting the search field on a theme change used to discard its selection.
+func TestHistorySearchKeepsSelectionOnThemeChange(t *testing.T) {
+	h := newHarness(t)
+	h.open()
+	defer h.ui.Close()
+	h.ui.Type("abc")
+	h.ui.Key(ui.Shift, ui.KeyLeft)
+	h.ui.SetDark(true)
+	h.ui.Frame()
+	h.ui.Type("d")
+	if field, ok := h.ui.AccessByRole(ui.RoleTextField, searchLabel); !ok || field.Value != "abd" {
+		t.Fatalf("editing the selected suffix gave %q", field.Value)
+	}
+	if issues := slices.Concat(h.ui.Untracked(), h.ui.StaticEffects(), h.ui.OwnedWrites(), h.ui.StoreWrites()); len(issues) != 0 {
+		t.Errorf("unexpected reactive diagnostics: %v", issues)
+	}
+}
+
+// Space activates on release, which can fall after the utterance ended.
+func TestHistoryStopKeyDuringCompletion(t *testing.T) {
+	h := newHarness(t)
+	h.put("original", "译文")
+	h.open()
+	defer h.ui.Close()
+	h.click("朗读原文")
+	if err := h.ui.Focus("停止朗读原文"); err != nil {
+		t.Fatal(err)
+	}
+	h.ui.KeyPress(0, ui.KeySpace)
+	h.speechDone[0](nil)
+	h.settle()
+	h.ui.KeyRelease(0, ui.KeySpace)
+	if len(h.spoken) != 1 || !h.ui.Focused("朗读原文") {
+		t.Fatalf("releasing Stop started speech or lost focus: %v", h.spoken)
+	}
+	h.ui.Key(0, ui.KeySpace)
+	if len(h.spoken) != 2 {
+		t.Fatal("a fresh Space press did not start speech")
 	}
 }

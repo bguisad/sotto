@@ -130,7 +130,7 @@ func TestBubbleCardWholeHeaderTogglesOnce(t *testing.T) {
 			if !ok {
 				t.Fatal("card header missing")
 			}
-			tt.ClickAt(header.X+header.W*fraction, header.Y+header.H/2)
+			tt.ClickAt(ui.Point{X: header.X + header.W*fraction, Y: header.Y + header.H/2})
 			if v.collapsed["google"] != wantCollapsed || tt.HasText("你好") == wantCollapsed {
 				t.Fatalf("header position %v collapsed=%v bodyVisible=%v, want collapsed=%v", fraction,
 					v.collapsed["google"], tt.HasText("你好"), wantCollapsed)
@@ -165,8 +165,8 @@ func TestBubbleComposerGrowsWithText(t *testing.T) {
 	tt.Key(ui.Shift, ui.KeyEnter)
 	tt.Type("two")
 	two, ok := tt.Find("要翻译的原文")
-	if !ok || two.H <= one.H || v.composerScroll.MaxY > 0 {
-		t.Fatalf("editor did not grow to fit the second line: one=%+v two=%+v maxY=%v", one, two, v.composerScroll.MaxY)
+	if !ok || two.H <= one.H || v.composerMaxY() > 0 {
+		t.Fatalf("editor did not grow to fit the second line: one=%+v two=%+v maxY=%v", one, two, v.composerMaxY())
 	}
 }
 
@@ -242,7 +242,7 @@ func TestBubbleOpeningFitsStatusActions(t *testing.T) {
 			}, false)
 			// Before the first resize, an empty panel still needs to show its status action.
 			height := bubbleOpeningHeight(tc.trigger, "", tc.status)
-			tt := ui.NewTester(v.render, 480, height)
+			tt := ui.NewTester(v.render, 480, float32(height))
 			if err := tt.Click(tc.action); err != nil {
 				t.Fatal(err)
 			}
@@ -263,13 +263,13 @@ func TestBubbleEmptyHeightStaysCompactAcrossMenuOpen(t *testing.T) {
 			h := bubbleLayoutHeight(m.height, bubbleMaxHeight)
 			heights = append(heights, h)
 			if tt != nil {
-				tt.SetSize(480, h)
+				tt.Resize(float32(480), float32(h))
 			}
 		},
 	})
 	v.applyState(BubbleState{ID: 1, Generation: 1, SessionID: "empty-h", ShowID: 1,
 		Trigger: "input", Settings: cfg}, true)
-	tt = ui.NewTester(v.render, 480, bubbleOpeningHeight("input", "", TaskStatus{}))
+	tt = ui.NewTester(v.render, 480, float32(bubbleOpeningHeight("input", "", TaskStatus{})))
 	for range 3 {
 		tt.Frame()
 	}
@@ -289,5 +289,63 @@ func TestBubbleEmptyHeightStaysCompactAcrossMenuOpen(t *testing.T) {
 	}
 	if got := heights[len(heights)-1]; got != compact {
 		t.Fatalf("open language menu changed height to %d, want %d", got, compact)
+	}
+}
+
+// A transient window can be hidden without a blur. A held press must not
+// copy the text of the next selection when the window is reused.
+func TestBubbleSessionChangeCancelsSourcePress(t *testing.T) {
+	cfg := testBubbleConfig()
+	var copies []string
+	v := newBubbleView(1, cfg, bubbleViewActions{copyText: func(text string) error {
+		copies = append(copies, text)
+		return nil
+	}})
+	v.applyState(BubbleState{SessionID: "first", ShowID: 1, Text: "hello", Trigger: "selection", Settings: cfg}, false)
+	tt := ui.NewTester(v.render, 480, 380)
+	defer tt.Close()
+	r, ok := tt.Find("复制原文")
+	if !ok {
+		t.Fatal("missing source copy")
+	}
+	at := ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}
+	tt.Press(at, 0)
+	tt.SetWindowHidden(true)
+	v.onHidden()
+	v.applyState(BubbleState{SessionID: "second", ShowID: 2, Generation: 2, Text: "world", Trigger: "selection", Settings: cfg}, false)
+	tt.SetWindowHidden(false)
+	tt.Frame()
+	tt.Release(at)
+	if len(copies) != 0 {
+		t.Fatalf("old press copied %q", copies)
+	}
+	if err := tt.Click("复制原文"); err != nil || len(copies) != 1 || copies[0] != "world" {
+		t.Fatalf("new click copied %q, err=%v", copies, err)
+	}
+}
+
+// Finishing a stream used to remove the pressed header before release.
+func TestBubbleCollapseDuringStreamCompletion(t *testing.T) {
+	cfg := testBubbleConfig()
+	v := newBubbleView(1, cfg, bubbleViewActions{})
+	v.applyState(BubbleState{SessionID: "stream", ReqID: "req", Text: "hello", Trigger: "selection", Settings: cfg}, false)
+	v.applyResult(TranslationUpdateMsg{ReqID: "req", Service: "google", Text: "你", Streaming: true})
+	tt := ui.NewTester(v.render, 480, 380)
+	defer tt.Close()
+	r, ok := tt.Find("折叠 Google")
+	if !ok {
+		t.Fatal("missing stream header")
+	}
+	at := ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}
+	tt.Press(at, 0)
+	v.applyResult(TranslationUpdateMsg{ReqID: "req", Service: "google", Text: "你好"})
+	tt.Frame()
+	tt.Release(at)
+	if tt.HasText("你好") || !tt.Focused("展开 Google") {
+		t.Fatal("final result interrupted collapse")
+	}
+	tt.Key(0, ui.KeySpace)
+	if !tt.HasText("你好") || tt.HasText("生成中") {
+		t.Fatal("expanding did not reveal the completed result")
 	}
 }
