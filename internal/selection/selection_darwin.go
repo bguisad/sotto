@@ -230,10 +230,11 @@ func grabClipboard(ctx context.Context) (Selection, error) {
 }
 
 const (
-	axSelectionTimeout     = 250 * time.Millisecond
-	axCannotComplete       = -25204
-	axAttributeUnsupported = -25205
-	axNoValue              = -25212
+	axSelectionTimeout                  = 250 * time.Millisecond
+	axCannotComplete                    = -25204
+	axAttributeUnsupported              = -25205
+	axParameterizedAttributeUnsupported = -25213
+	axNoValue                           = -25212
 )
 
 var axAdmission = make(nativeSlot, 1)
@@ -340,7 +341,7 @@ func readAX(ctx context.Context, s macSource, target *macReplacementTarget, pass
 			sel, err = readAXParents(ctx, focus, s.pid, &outcome)
 		}
 		if target != nil && !target.disabled && ctx.Err() == nil {
-			target.readOnly = (!focusedText && err == nil) || !target.toolbarEditable(focus)
+			target.readOnly = sel.EditBlocked || (!focusedText && err == nil) || !target.toolbarEditable(focus)
 		}
 		if err == nil && outcome == "range" {
 			hit = "range"
@@ -688,9 +689,10 @@ func (editor macEditor) readSelection(ctx context.Context, node uintptr, outcome
 			}
 		}
 	}
+	var readOnly bool
 	if text == "" && r.length > 0 {
 		var err error
-		text, err = editor.textForSelection(ctx, node, value, r)
+		text, readOnly, err = editor.textForSelection(ctx, node, value, r)
 		if err != nil {
 			return Selection{}, err
 		}
@@ -702,7 +704,7 @@ func (editor macEditor) readSelection(ctx context.Context, node uintptr, outcome
 		*focused = macAXSelection{span: r, hasSpan: value != 0, text: text}
 	}
 	if text != "" {
-		sel := Selection{Text: text, Via: "ax"}
+		sel := Selection{Text: text, Via: "ax", EditBlocked: readOnly}
 		if r.length > 0 {
 			sel.Rect, sel.HasRect = axSelectionBounds(node, value)
 		}
@@ -720,9 +722,9 @@ func (editor macEditor) readSelection(ctx context.Context, node uintptr, outcome
 
 // AXStringForRange reads the requested offsets even if they are no longer
 // selected. Check for a changed range before accepting text or trying copy.
-func (editor macEditor) textForSelection(ctx context.Context, node, span uintptr, expected axTextRange) (string, error) {
+func (editor macEditor) textForSelection(ctx context.Context, node, span uintptr, expected axTextRange) (text string, readOnly bool, err error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", false, err
 	}
 	var value uintptr
 	code := axParameter(node, macnative.String("AXStringForRange"), span, &value)
@@ -730,24 +732,25 @@ func (editor macEditor) textForSelection(ctx context.Context, node, span uintptr
 		defer cfRelease(value)
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", false, err
 	}
-	var text string
 	if code == 0 && value != 0 && cfTypeID(value) == cfStringID() {
 		text = macnative.GoString(objc.ID(value))
-	} else if axAttributeMissing(code) {
-		text = editor.rangeFallback(node, expected)
+	} else if axAttributeMissing(code) || code == axParameterizedAttributeUnsupported {
+		text, readOnly = editor.rangeFallback(node, expected)
 	}
 	current, ok := axSelectedRange(node)
-	// Losing a previously observed range cannot authorize copying the
-	// newly focused element, even when the PID has not changed.
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	// Losing the range must not trigger Copy on a newly focused control.
 	if !ok || current != expected {
-		return "", ErrSourceChanged
+		return "", false, ErrSourceChanged
 	}
 	if int64(utf16Length(text)) != expected.length {
-		return "", nil
+		return "", false, nil
 	}
-	return text, nil
+	return text, readOnly, nil
 }
 
 func axSelectionBounds(node, span uintptr) (Rect, bool) {
