@@ -25,24 +25,34 @@ func bubbleOpeningHeight(trigger, text string, status TaskStatus) int {
 	return 200
 }
 
-// bubblePlacement anchors the initial layout beside the selection. Its work
-// area also constrains the reading viewport after the first result arrives.
+type placementKind uint8
+
+const (
+	besidePoint placementKind = iota
+	inputDefault
+	screenCenter
+	remembered
+)
+
+// The opening placement also constrains the reading viewport after the first result.
 type bubblePlacement struct {
-	displayID          int64
-	work               mygo.Rectangle
-	point              mygo.Point
-	input, above, left bool
+	displayID   int64
+	work        mygo.Rectangle
+	point       mygo.Point
+	kind        placementKind
+	above, left bool
 }
 
-func newBubblePlacement(display mygo.Display, point mygo.Point, input bool, width int) bubblePlacement {
+func newBubblePlacement(display mygo.Display, point mygo.Point, kind placementKind, width int) bubblePlacement {
 	work := display.WorkArea
-	below := work.Y + work.Height - bubbleMargin - point.Y - bubbleGap
-	above := point.Y - bubbleGap - work.Y - bubbleMargin
-	return bubblePlacement{
-		displayID: display.ID, work: work, point: point, input: input,
-		above: below < min(480, bubbleHeightLimit(work)) && above > below,
-		left:  point.X+bubbleGap+width > work.X+work.Width-bubbleMargin,
+	p := bubblePlacement{displayID: display.ID, work: work, point: point, kind: kind}
+	if kind == besidePoint {
+		below := work.Y + work.Height - bubbleMargin - point.Y - bubbleGap
+		above := point.Y - bubbleGap - work.Y - bubbleMargin
+		p.above = below < min(480, bubbleHeightLimit(work)) && above > below
+		p.left = point.X+bubbleGap+width > work.X+work.Width-bubbleMargin
 	}
+	return p
 }
 
 // Keep the anchor's display through content growth, even if the temporarily
@@ -64,7 +74,11 @@ func (p *bubblePlacement) refresh(displays []mygo.Display, fallback mygo.Display
 		X: min(max(p.point.X, work.X), work.X+max(work.Width-1, 0)),
 		Y: min(max(p.point.Y, work.Y), work.Y+max(work.Height-1, 0)),
 	}
-	*p = newBubblePlacement(display, point, p.input, width)
+	if p.kind == remembered {
+		point.X = work.X + (p.point.X - p.work.X)
+		point.Y = work.Y + (p.point.Y - p.work.Y)
+	}
+	*p = newBubblePlacement(display, point, p.kind, width)
 }
 
 func bubbleHeightLimit(work mygo.Rectangle) int {
@@ -72,16 +86,23 @@ func bubbleHeightLimit(work mygo.Rectangle) int {
 }
 
 func (p bubblePlacement) position(width, height int) (int, int) {
-	x, y := p.point.X+bubbleGap, p.point.Y+bubbleGap
-	if p.left {
-		x = p.point.X - bubbleGap - width
-	}
-	if p.above {
-		y = p.point.Y - bubbleGap - height
-	}
-	if p.input {
+	x, y := p.point.X, p.point.Y
+	switch p.kind {
+	case besidePoint:
+		x += bubbleGap
+		y += bubbleGap
+		if p.left {
+			x = p.point.X - bubbleGap - width
+		}
+		if p.above {
+			y = p.point.Y - bubbleGap - height
+		}
+	case inputDefault:
 		x = p.work.X + (p.work.Width-width)/2
 		y = p.work.Y + p.work.Height/4
+	case screenCenter:
+		x = p.work.X + (p.work.Width-width)/2
+		y = p.work.Y + (p.work.Height-height)/2
 	}
 	return clampBubblePosition(p.work, x, y, width, height)
 }
@@ -93,8 +114,27 @@ func clampBubblePosition(work mygo.Rectangle, x, y, width, height int) (int, int
 		min(max(y, work.Y+marginY), work.Y+max(work.Height-height-marginY, 0))
 }
 
-func bubbleDisplay(bounds mygo.Rectangle) mygo.Display {
-	return mygo.Screen.DisplayNearestPoint(mygo.Point{X: bounds.X + bounds.Width/2, Y: bounds.Y + bounds.Height/2})
+func rectCenter(r mygo.Rectangle) mygo.Point {
+	return mygo.Point{X: r.X + r.Width/2, Y: r.Y + r.Height/2}
+}
+
+// Use the same display snapshot for placement and move detection. Bounds
+// exclude their right and bottom edges, even where two displays touch.
+func displayAt(displays []mygo.Display, point mygo.Point) mygo.Display {
+	var nearest mygo.Display
+	best := math.MaxInt
+	for _, d := range displays {
+		b := d.Bounds
+		dx := max(b.X-point.X, 0, point.X-(b.X+b.Width-1))
+		dy := max(b.Y-point.Y, 0, point.Y-(b.Y+b.Height-1))
+		if dx == 0 && dy == 0 {
+			return d
+		}
+		if dist := dx*dx + dy*dy; dist < best {
+			nearest, best = d, dist
+		}
+	}
+	return nearest
 }
 
 // bubblePosition tracks actual geometry, not event counts: a native move
@@ -140,20 +180,12 @@ func (p *bubblePosition) moved(bounds mygo.Rectangle, displays []mygo.Display) b
 
 // Native callbacks can run inside these calls; delayed callbacks instead see
 // the actual resulting position recorded before the main thread yields.
-func (b *bubble) changeGeometry(change func()) {
+func (b *bubble) changeGeometry(displays []mygo.Display, change func()) {
 	adjusting := b.adjustingLayout
 	b.adjustingLayout = true
 	defer func() { b.adjustingLayout = adjusting }()
 	change()
-	b.positionState.remember(b.win.Bounds(), mygo.Screen.Displays())
-}
-
-func (b *bubble) setPosition(x, y int) {
-	b.changeGeometry(func() { b.win.SetPosition(x, y) })
-}
-
-func (b *bubble) setContentSize(width, height int) {
-	b.changeGeometry(func() { b.win.SetContentSize(width, height) })
+	b.positionState.remember(b.win.Bounds(), displays)
 }
 
 // reflow runs on the main thread. A zero contentHeight keeps the current size.
@@ -166,14 +198,18 @@ func (m *Manager) reflow(b *bubble, fitFrame bool, contentHeight int) {
 	defer func() { b.adjustingLayout = false }()
 	bounds := b.win.Bounds()
 	displays := mygo.Screen.Displays()
-	if b.positionState.moved(bounds, displays) {
-		b.placement = nil
-	}
-	display := bubbleDisplay(bounds)
+	display := displayAt(displays, rectCenter(bounds))
 	work := display.WorkArea
 	m.mu.Lock()
 	pinned := b.pinned
+	active := m.transient == b && b.presentationShown && !b.closeClaimed && !pinned
 	m.mu.Unlock()
+	if b.positionState.moved(bounds, displays) {
+		b.placement = nil
+		if b.rememberPosition && active && b.win.IsVisible() {
+			m.positions.record(display, bounds)
+		}
+	}
 	if !pinned && b.placement != nil {
 		b.placement.refresh(displays, display, bounds.Width)
 		work = b.placement.work
@@ -202,7 +238,7 @@ func (m *Manager) reflow(b *bubble, fitFrame bool, contentHeight int) {
 	if next != bounds {
 		// AppKit displays each frame change. Commit size and origin together
 		// when the initial layout or a display change needs both.
-		b.changeGeometry(func() { b.win.SetBounds(next) })
+		b.changeGeometry(displays, func() { b.win.SetBounds(next) })
 	}
 }
 
