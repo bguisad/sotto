@@ -106,35 +106,10 @@ func (r *Recognizer) Recognize(ctx context.Context, img image.Image) (Result, er
 		if err != nil {
 			return result, fmt.Errorf("ocr crop %d: %w", i, err)
 		}
-		stage = time.Now()
-		input, err := recognitionInput(ctx, cropped, r.config)
-		result.Timings.RecognitionPreprocessUS += time.Since(stage).Microseconds()
+		d, err := r.recognizeLine(ctx, cropped, &result)
 		if err != nil {
-			return result, fmt.Errorf("ocr recognition preprocessing %d: %w", i, err)
+			return result, fmt.Errorf("ocr recognition %d: %w", i, err)
 		}
-		result.Diagnostics.RecognitionCalls++
-		var decodedLines []decoded
-		inference, err := run(ctx, r.rec, input, func(out Tensor) error {
-			if len(out.Shape) != 3 || out.Shape[0] != 1 {
-				postErr = fmt.Errorf("ocr recognition expected [1,T,C], got %v", out.Shape)
-				return postErr
-			}
-			stage := time.Now()
-			decodedLines, postErr = decode(ctx, out, r.labels, r.config.MaxTensorElements)
-			result.Timings.DecodeUS += time.Since(stage).Microseconds()
-			if postErr != nil {
-				postErr = fmt.Errorf("ocr CTC %d: %w", i, postErr)
-			}
-			return postErr
-		})
-		result.Timings.RecognitionInferenceUS += inference.Microseconds()
-		if postErr != nil {
-			return result, postErr
-		}
-		if err != nil {
-			return result, fmt.Errorf("ocr recognition inference %d: %w", i, err)
-		}
-		d := decodedLines[0]
 		if d.text == "" {
 			result.Diagnostics.EmptyLines++
 		}
@@ -145,6 +120,76 @@ func (r *Recognizer) Recognize(ctx context.Context, img image.Image) (Result, er
 	}
 	result.Lines = lines
 	return result, nil
+}
+
+// Keep one line and its original quad for layout and image translation.
+// Each inference releases its native output before the next part starts.
+func (r *Recognizer) recognizeLine(ctx context.Context, img crop, result *Result) (decoded, error) {
+	count, margin := recognitionParts(img.w, img.h, r.config.MaxRecWidth)
+	if count > r.config.MaxCandidates-result.Diagnostics.RecognitionCalls {
+		return decoded{}, fmt.Errorf("%w: recognition calls", ErrLimit)
+	}
+	var tokens []Token
+	seam := 0
+	for i := range count {
+		start := i * img.w / count
+		left, right := max(0, start-margin), min(img.w, (i+1)*img.w/count+margin)
+		line, steps, err := r.recognizePart(ctx, img, left, right, result)
+		if err != nil {
+			return decoded{}, fmt.Errorf("part %d: %w", i, err)
+		}
+		if count == 1 {
+			return line, nil
+		}
+		// Align each part to the previous seam so rounding in the model's
+		// output width cannot accumulate across a long line.
+		width := right - left
+		padding := (margin*steps + width/2) / width
+		part := line.tokens
+		if i == 0 {
+			tokens, seam = part, steps-padding
+			continue
+		}
+		offset := seam - padding
+		for j := range part {
+			part[j].Step += offset
+		}
+		tokens = joinTokens(tokens, part, seam)
+		seam = offset + steps - padding
+	}
+	return decodedTokens(tokens), nil
+}
+
+// Only decoded tokens and the CTC step count outlive the borrowed model output.
+func (r *Recognizer) recognizePart(ctx context.Context, img crop, left, right int, result *Result) (decoded, int, error) {
+	stage := time.Now()
+	input, err := recognitionInput(ctx, img, left, right, r.config)
+	result.Timings.RecognitionPreprocessUS += time.Since(stage).Microseconds()
+	if err != nil {
+		return decoded{}, 0, fmt.Errorf("preprocessing: %w", err)
+	}
+
+	result.Diagnostics.RecognitionCalls++
+	var line decoded
+	var steps int
+	inference, err := run(ctx, r.rec, input, func(out Tensor) error {
+		if len(out.Shape) != 3 || out.Shape[0] != 1 {
+			return fmt.Errorf("expected [1,T,C], got %v", out.Shape)
+		}
+		stage := time.Now()
+		lines, err := decode(ctx, out, r.labels, r.config.MaxTensorElements)
+		result.Timings.DecodeUS += time.Since(stage).Microseconds()
+		if err != nil {
+			return fmt.Errorf("CTC: %w", err)
+		}
+		line, steps = lines[0], int(out.Shape[1])
+		return nil
+	})
+	result.Timings.RecognitionInferenceUS += inference.Microseconds()
+	if err != nil {
+		return decoded{}, 0, fmt.Errorf("inference: %w", err)
+	}
+	return line, steps, nil
 }
 
 func run(ctx context.Context, r Runner, input Tensor, consume func(Tensor) error) (time.Duration, error) {
