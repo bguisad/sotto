@@ -207,7 +207,7 @@ type bubbleView struct {
 	submittedText  string
 	composerText   *ui.Signal[string]
 	ui             bubbleSignals
-	mounted        bool
+	context        *ui.Context
 	heightLoop     *ui.FrameLoop
 	retryService   string
 	refreshRuns    map[string]string // service (empty for a full run) to request ID
@@ -270,6 +270,11 @@ func (v *bubbleView) applyState(st BubbleState, focus bool) {
 	v.stopPlayback()
 	samePresentation := st.SessionID == v.sessionID && st.ShowID == v.showID
 	if !samePresentation {
+		// A hidden window can retain the last draft's editor focus. Clear it
+		// before loading new text so stray keystrokes cannot edit a result.
+		if !focus && v.context != nil {
+			v.context.Blur()
+		}
 		v.collapsed = make(map[string]bool)
 	}
 	v.selectMDict("")
@@ -853,6 +858,48 @@ func (v *bubbleView) copyText(text string) bool {
 	return true
 }
 
+// Use the same order as the mounted rows, including live settings changes.
+func (v *bubbleView) firstTranslation() string {
+	for _, id := range v.ui.services.Peek() {
+		card := v.cards[id]
+		if card == nil || !card.ready() || card.Mode != config.Translate || !card.hasPlainText() {
+			continue
+		}
+		if strings.TrimSpace(card.Text) != "" {
+			return card.Text
+		}
+	}
+	return ""
+}
+
+func (v *bubbleView) copyAndClose() {
+	var text string
+	switch {
+	case v.isRecognizing():
+		return
+	case v.isDirty():
+		ui.Current().Toast(v.statusMessage())
+		return
+	case v.isOCRDraft():
+		text = v.composerText.Peek()
+		if strings.TrimSpace(text) == "" {
+			return
+		}
+	default:
+		text = v.firstTranslation()
+		if text == "" {
+			ui.Current().Toast("暂无可复制的译文")
+			return
+		}
+	}
+
+	// A native clipboard write can dispatch another presentation or request.
+	session, show, revision := v.sessionID, v.showID, v.revision
+	if v.copyText(text) && session == v.sessionID && show == v.showID && revision == v.revision {
+		v.closeBubble()
+	}
+}
+
 func (v *bubbleView) copyAndToast(text string, toast string) {
 	c := ui.Current()
 	if v.copyText(text) {
@@ -912,8 +959,8 @@ func actionButton(icon *ui.SVG, label, tip string, ready bool) ui.Element {
 
 func (v *bubbleView) render() {
 	c := ui.Current()
-	v.mounted = true
-	ui.OnCleanup(func() { v.mounted = false; v.releaseMDict() })
+	v.context = c
+	ui.OnCleanup(func() { v.context = nil; v.releaseMDict() })
 	shared.BodyFontShortcuts(v.actions.adjustBodyFontSize)
 	ui.Shortcut(0, ui.KeyEscape, v.closeBubble)
 	ui.Watch(v.ui.speechError.Get, func(msg, _ *string) {
@@ -1095,15 +1142,17 @@ func (v *bubbleView) renderComposer(palette *ui.Memo[*bubblePalette], theme *ui.
 						v.closeBubble()
 					case k.Key == ui.KeyEnter && k.Mods == 0:
 						v.submitComposer(k.Text())
-					case k.Key == ui.KeyEnter && k.Mods == ui.Cmd && v.trigger == TriggerOCRText && !v.isRecognizing():
-						if text := k.Text(); strings.TrimSpace(text) != "" && v.copyText(text) {
-							v.closeBubble()
-						}
 					default:
 						return false
 					}
 					return true
 				})
+			// The window shortcut also works when a result has keyboard focus.
+			ui.Shortcut(ui.Cmd, ui.KeyEnter, func() {
+				if !ui.Current().ShortcutRepeated() && !editor.Composing() {
+					v.copyAndClose()
+				}
+			})
 			v.composerLines = editor.TrackLines()
 			v.inputScrollbar.track(func() float32 { return v.composerLines.Get().ScrollY })
 			editor.Ref(&v.composerHandle).KeepScrollbars(true).Label("要翻译的原文").
@@ -1430,7 +1479,11 @@ func (v *bubbleView) renderCardError(p bubblePalette, svc string, card *bubbleCa
 }
 
 func (c *bubbleCard) ready() bool {
-	return !c.Loading && !c.Streaming && c.Err == ""
+	return !c.Waiting && !c.Loading && !c.Streaming && c.Err == ""
+}
+
+func (c *bubbleCard) hasPlainText() bool {
+	return c.Text != "" && c.Dictionary == nil && len(c.MDict) == 0
 }
 
 func (v *bubbleView) renderCard(p bubblePalette, svc string, card *bubbleCard, hit *translate.MDictHit) {
